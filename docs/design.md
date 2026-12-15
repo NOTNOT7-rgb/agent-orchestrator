@@ -43,6 +43,62 @@ stateDiagram-v2
     failed --> [*]
 ```
 
+## End-to-end workflow and safety gates
+
+```mermaid
+flowchart TD
+    Start["1. You run: agent-orchestrator run"] --> KS{"Kill switch active?"}
+    KS -->|Yes| Abort["Run aborted immediately"]
+    KS -->|No| Recall["Supervisor checks SQLite episodic and vector memory"]
+    Recall --> Research["Research batches find up to 20 uncontacted leads"]
+    Research --> Merge1["Supervisor merges and deduplicates by domain"]
+    Merge1 --> Enrich["Enrichment batches look up decision makers"]
+    Enrich --> FailCheck{"Enrichment outcome"}
+    FailCheck -->|Error with retries left| Retry["Schedule retry up to max-retries"]
+    Retry --> Enrich
+    FailCheck -->|Retries exhausted| GateRetry["PAUSE: awaiting_human retry_exhausted"]
+    GateRetry --> Intervene["You run: inspect-gate then intervene"]
+    Intervene -->|grant_retry_override| Enrich
+    Intervene -->|provide_manual_result| Draft
+    Intervene -->|abort| Abort
+    FailCheck -->|All succeeded| Draft["Drafting agent writes personalized emails"]
+    Draft --> GateSend["PAUSE: awaiting_human irreversible_action"]
+    GateSend --> Inspect["You run: inspect-gate to preview drafts and digest"]
+    Inspect -->|You run: reject| RejectEnd["Run stops, zero emails sent"]
+    Inspect -->|You run: approve with digest and --resume| Send["GuardedToolExecutor checks digest and sends emails"]
+    Send --> SaveMem["Save episodic run, vector memory, and JSONL trace"]
+    SaveMem --> Done["Run completed"]
+```
+
+## Pause and resume across CLI commands
+
+```mermaid
+sequenceDiagram
+    actor You
+    participant CLI as agent-orchestrator CLI
+    participant Sup as Supervisor
+    participant DB as SQLite Memory and Gates
+    participant Tools as GuardedToolExecutor
+
+    You->>CLI: run --goal "Find 20 qualified leads..."
+    CLI->>Sup: start_run()
+    Sup->>DB: Recall past runs and contacted domains
+    Sup->>Tools: Run research, enrichment, and drafting tools
+    Sup->>DB: Save checkpoint and open gate with SHA-256 digest
+    CLI-->>You: Paused (awaiting_human)
+
+    You->>CLI: inspect-gate run_id
+    CLI->>DB: Load gate summary and draft previews
+    CLI-->>You: Show 20 drafts and payload_digest
+
+    You->>CLI: approve run_id --digest hash --resume
+    CLI->>DB: Save HumanDecision(approve)
+    CLI->>Sup: resume_run()
+    Sup->>Tools: send_email (verifies digest and idempotency key)
+    Sup->>DB: Save episode, lead registry, and trace log
+    CLI-->>You: Completed (20 emails sent, 0 duplicates)
+```
+
 ## Domain invariants
 
 Three invariants hold across every run and are enforced in code rather than prompts.

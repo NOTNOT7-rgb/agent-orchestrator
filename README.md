@@ -44,6 +44,35 @@ Excerpt from an actual run trace showing the mandatory pre-dispatch `hitl_paused
 
 `GuardedToolExecutor` verifies that persisted digest against every email payload before `send_email` runs and records `idempotency_key` entries in SQLite so resumed runs never double-send.
 
+```mermaid
+sequenceDiagram
+    actor You
+    participant CLI as agent-orchestrator CLI
+    participant Sup as Supervisor
+    participant DB as SQLite Memory and Gates
+    participant Tools as GuardedToolExecutor
+
+    You->>CLI: run --goal "Find 20 qualified leads..."
+    CLI->>Sup: start_run()
+    Sup->>DB: Recall past runs and contacted domains
+    Sup->>Tools: Run research, enrichment, and drafting tools
+    Sup->>DB: Save checkpoint and open gate with SHA-256 digest
+    CLI-->>You: Paused (awaiting_human)
+
+    You->>CLI: inspect-gate run_id
+    CLI->>DB: Load gate summary and draft previews
+    CLI-->>You: Show 20 drafts and payload_digest
+
+    You->>CLI: approve run_id --digest hash --resume
+    CLI->>DB: Save HumanDecision(approve)
+    CLI->>Sup: resume_run()
+    Sup->>Tools: send_email (verifies digest and idempotency key)
+    Sup->>DB: Save episode, lead registry, and trace log
+    CLI-->>You: Completed (20 emails sent, 0 duplicates)
+```
+
+See [docs/design.md](docs/design.md) for the full end-to-end flowchart covering retries, interventions, and kill-switch paths.
+
 ## Modules
 
 - `src/agent_orchestrator/types.py` defines branded IDs, strict Pydantic v2 models, and `compute_payload_digest`.
