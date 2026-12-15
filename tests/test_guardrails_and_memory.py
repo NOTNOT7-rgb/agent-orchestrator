@@ -25,6 +25,7 @@ from agent_orchestrator.providers import (
     EnvAdapterProvider,
     ProviderConfigError,
 )
+from agent_orchestrator.supervisor import Supervisor
 from agent_orchestrator.tools import (
     ApprovalRequiredError,
     GuardedToolExecutor,
@@ -42,6 +43,7 @@ from agent_orchestrator.types import (
     DraftId,
     EmailDraft,
     EventType,
+    FaultSpec,
     HumanAction,
     IdempotencyKey,
     LeadId,
@@ -51,6 +53,7 @@ from agent_orchestrator.types import (
     RunStatus,
     TaskId,
     TaskNode,
+    TaskStatus,
     ToolPolicy,
 )
 
@@ -436,3 +439,135 @@ def test_gemini_provider_sends_api_key_in_header_not_url(
     assert secret_key not in str(captured["url"])
     assert "?key=" not in str(captured["url"])
     assert captured["headers"]["x-goog-api-key"] == secret_key  # type: ignore[index]
+
+
+def test_provider_malformed_json_raises_provider_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+
+    from agent_orchestrator.providers import ProviderError
+
+    monkeypatch.setenv("ORCHESTRATOR_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    class _BadJsonResp:
+        def __enter__(self) -> _BadJsonResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b"not json"
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0.0: _BadJsonResp())
+
+    provider = EnvAdapterProvider("gemini")
+    with pytest.raises(ProviderError) as exc_info:
+        provider._generate_text("hello")
+    assert exc_info.value.retryable is False
+
+    sup = Supervisor(tmp_path / "orch.db", tmp_path / "traces", max_retries=2)
+    state = sup.start_run("Test malformed JSON")
+    draft_task = state.tasks[TaskId("draft_emails")]
+    assert state.status == RunStatus.FAILED
+    assert draft_task.status == TaskStatus.FAILED
+    assert draft_task.retries_used == 0
+    assert sup.hitl.inspect_gate(state.run_id) is None
+
+
+def test_provider_http_4xx_non_retryable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+
+    from agent_orchestrator.providers import ProviderError
+
+    monkeypatch.setenv("ORCHESTRATOR_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    def _raise_400(req: urllib.request.Request, timeout: float = 0.0) -> object:
+        raise urllib.error.HTTPError(
+            req.full_url, 400, "Bad Request", Message(), io.BytesIO(b"bad")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_400)
+
+    provider = EnvAdapterProvider("gemini")
+    with pytest.raises(ProviderError) as exc_info:
+        provider._generate_text("hello")
+    assert exc_info.value.retryable is False
+    assert exc_info.value.status_code == 400
+
+    sup = Supervisor(tmp_path / "orch.db", tmp_path / "traces", max_retries=2)
+    state = sup.start_run("Test HTTP 400")
+    draft_task = state.tasks[TaskId("draft_emails")]
+    assert state.status == RunStatus.FAILED
+    assert draft_task.status == TaskStatus.FAILED
+    assert draft_task.retries_used == 0
+
+
+def test_provider_http_429_retryable_with_backoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import time
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+
+    from agent_orchestrator.providers import ProviderError
+    from agent_orchestrator.supervisor import RETRY_BACKOFF_SECONDS
+
+    monkeypatch.setenv("ORCHESTRATOR_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    def _raise_429(req: urllib.request.Request, timeout: float = 0.0) -> object:
+        raise urllib.error.HTTPError(
+            req.full_url, 429, "Too Many Requests", Message(), io.BytesIO(b"rate limit")
+        )
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_429)
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
+
+    provider = EnvAdapterProvider("gemini")
+    with pytest.raises(ProviderError) as exc_info:
+        provider._generate_text("hello")
+    assert exc_info.value.retryable is True
+    assert exc_info.value.status_code == 429
+
+    sup = Supervisor(tmp_path / "orch.db", tmp_path / "traces", max_retries=2)
+    state = sup.start_run("Test HTTP 429")
+    assert state.status == RunStatus.AWAITING_HUMAN
+    assert state.tasks[TaskId("draft_emails")].retries_used == 2
+    assert sleeps == list(RETRY_BACKOFF_SECONDS)
+
+
+def test_step_cap_aborts_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    sup = Supervisor(
+        tmp_path / "orch.db",
+        tmp_path / "traces",
+        fault_specs=[FaultSpec(task_id=TaskId("research_batch_1"), fail_count=5)],
+        max_steps_per_run=2,
+        max_retries=5,
+    )
+    state = sup.start_run("Test step cap abort")
+    assert state.status == RunStatus.ABORTED
+    assert state.error_message is not None
+    assert "max_steps_per_run exceeded" in state.error_message
+    assert all(t.status != TaskStatus.RUNNING for t in state.tasks.values())
+
+    loaded = sup.short_term.load_checkpoint(state.run_id)
+    assert loaded is not None
+    assert loaded.status == RunStatus.ABORTED

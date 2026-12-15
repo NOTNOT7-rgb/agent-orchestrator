@@ -16,7 +16,7 @@ from agent_orchestrator.memory import (
     ShortTermMemory,
 )
 from agent_orchestrator.observability import MetricsAggregator, TraceLogger
-from agent_orchestrator.providers import build_provider
+from agent_orchestrator.providers import ProviderError, build_provider
 from agent_orchestrator.state_machine import compute_run_status, transition_task
 from agent_orchestrator.tools import (
     ApprovalRequiredError,
@@ -48,6 +48,8 @@ from agent_orchestrator.types import (
     new_run_id,
     utc_now,
 )
+
+RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.0)
 
 
 class Supervisor:
@@ -314,6 +316,9 @@ class Supervisor:
                 self.short_term.save_checkpoint(finalized)
                 return finalized
 
+            if current.steps_taken >= current.max_steps_per_run:
+                return self._abort_on_step_cap(current)
+
             if ready_task.requires_approval and ready_task.status == TaskStatus.PENDING:
                 drafts = ready_task.input_payload.get("drafts", [])
                 proposed_action = {
@@ -510,79 +515,13 @@ class Supervisor:
             ApprovalRequiredError,
             UnknownToolError,
         ) as exc:
-            attempt_latency_ms = round((time.perf_counter() - attempt_started) * 1000.0, 4)
-            failed_task = transition_task(
-                running_task,
-                TaskStatus.FAILED,
-                last_error=str(exc),
-            ).model_copy(
-                update={"latency_ms": round(running_task.latency_ms + attempt_latency_ms, 3)}
-            )
-            next_state = self._update_task_and_checkpoint(
-                state,
-                failed_task,
-                from_status=running_task.status,
-                error_message=str(exc),
-            )
-            self.trace_logger.emit(
-                run_id=next_state.run_id,
-                task_id=task_id,
-                agent_role=running_task.role,
-                event_type=EventType.RUN_FINISHED,
-                details={"status": next_state.status.value, "reason": str(exc)},
-            )
-            return next_state
+            return self._fail_task_non_retryable(state, running_task, attempt_started, str(exc))
+        except ProviderError as exc:
+            if not exc.retryable:
+                return self._fail_task_non_retryable(state, running_task, attempt_started, str(exc))
+            return self._handle_retryable_failure(state, running_task, attempt_started, str(exc))
         except Exception as exc:
-            error_msg = str(exc)
-            attempt_latency_ms = round((time.perf_counter() - attempt_started) * 1000.0, 4)
-            if running_task.retries_used < running_task.max_retries:
-                retrying_task = transition_task(
-                    running_task,
-                    TaskStatus.RETRYING,
-                    last_error=error_msg,
-                ).model_copy(
-                    update={"latency_ms": round(running_task.latency_ms + attempt_latency_ms, 3)}
-                )
-                next_state = self._update_task_and_checkpoint(
-                    state,
-                    retrying_task,
-                    from_status=running_task.status,
-                )
-                self.trace_logger.emit(
-                    run_id=next_state.run_id,
-                    task_id=task_id,
-                    agent_role=running_task.role,
-                    event_type=EventType.RETRY_SCHEDULED,
-                    details={
-                        "attempt": retrying_task.attempt,
-                        "retries_used": retrying_task.retries_used,
-                        "max_retries": retrying_task.max_retries,
-                        "latency_ms": attempt_latency_ms,
-                        "error": error_msg,
-                    },
-                )
-                return next_state
-
-            state_with_latency = state.model_copy(
-                update={
-                    "tasks": {
-                        **state.tasks,
-                        task_id: running_task.model_copy(
-                            update={
-                                "latency_ms": round(
-                                    running_task.latency_ms + attempt_latency_ms, 3
-                                )
-                            }
-                        ),
-                    }
-                }
-            )
-            paused_state, _gate = self.hitl.open_retry_exhausted_gate(
-                state_with_latency,
-                task_id,
-                last_error=error_msg,
-            )
-            return paused_state
+            return self._handle_retryable_failure(state, running_task, attempt_started, str(exc))
 
         completed_base = transition_task(
             running_task,
@@ -602,6 +541,122 @@ class Supervisor:
             completed_task,
             from_status=running_task.status,
         )
+
+    def _fail_task_non_retryable(
+        self,
+        state: RunState,
+        running_task: TaskNode,
+        attempt_started: float,
+        error_msg: str,
+    ) -> RunState:
+        attempt_latency_ms = round((time.perf_counter() - attempt_started) * 1000.0, 4)
+        failed_task = transition_task(
+            running_task,
+            TaskStatus.FAILED,
+            last_error=error_msg,
+        ).model_copy(
+            update={"latency_ms": round(running_task.latency_ms + attempt_latency_ms, 3)}
+        )
+        next_state = self._update_task_and_checkpoint(
+            state,
+            failed_task,
+            from_status=running_task.status,
+            error_message=error_msg,
+        )
+        self.trace_logger.emit(
+            run_id=next_state.run_id,
+            task_id=running_task.task_id,
+            agent_role=running_task.role,
+            event_type=EventType.RUN_FINISHED,
+            details={"status": next_state.status.value, "reason": error_msg},
+        )
+        return next_state
+
+    def _handle_retryable_failure(
+        self,
+        state: RunState,
+        running_task: TaskNode,
+        attempt_started: float,
+        error_msg: str,
+    ) -> RunState:
+        attempt_latency_ms = round((time.perf_counter() - attempt_started) * 1000.0, 4)
+        if running_task.retries_used < running_task.max_retries:
+            retrying_task = transition_task(
+                running_task,
+                TaskStatus.RETRYING,
+                last_error=error_msg,
+            ).model_copy(
+                update={"latency_ms": round(running_task.latency_ms + attempt_latency_ms, 3)}
+            )
+            next_state = self._update_task_and_checkpoint(
+                state,
+                retrying_task,
+                from_status=running_task.status,
+            )
+            backoff_idx = min(retrying_task.retries_used - 1, len(RETRY_BACKOFF_SECONDS) - 1)
+            backoff_s = RETRY_BACKOFF_SECONDS[backoff_idx]
+            self.trace_logger.emit(
+                run_id=next_state.run_id,
+                task_id=running_task.task_id,
+                agent_role=running_task.role,
+                event_type=EventType.RETRY_SCHEDULED,
+                details={
+                    "attempt": retrying_task.attempt,
+                    "retries_used": retrying_task.retries_used,
+                    "max_retries": retrying_task.max_retries,
+                    "backoff_seconds": backoff_s,
+                    "latency_ms": attempt_latency_ms,
+                    "error": error_msg,
+                },
+            )
+            time.sleep(backoff_s)
+            return next_state
+
+        state_with_latency = state.model_copy(
+            update={
+                "tasks": {
+                    **state.tasks,
+                    running_task.task_id: running_task.model_copy(
+                        update={
+                            "latency_ms": round(
+                                running_task.latency_ms + attempt_latency_ms, 3
+                            )
+                        }
+                    ),
+                }
+            }
+        )
+        paused_state, _gate = self.hitl.open_retry_exhausted_gate(
+            state_with_latency,
+            running_task.task_id,
+            last_error=error_msg,
+        )
+        return paused_state
+
+    def _abort_on_step_cap(self, state: RunState) -> RunState:
+        now = utc_now()
+        reason = f"max_steps_per_run exceeded ({state.max_steps_per_run})"
+        aborted = state.model_copy(
+            update={
+                "status": RunStatus.ABORTED,
+                "error_message": reason,
+                "updated_at": now,
+                "completed_at": now,
+            }
+        )
+        self.short_term.save_checkpoint(aborted)
+        self.trace_logger.emit(
+            run_id=aborted.run_id,
+            agent_role=AgentRole.SUPERVISOR,
+            event_type=EventType.RUN_FINISHED,
+            details={
+                "status": RunStatus.ABORTED.value,
+                "reason": reason,
+                "steps_taken": state.steps_taken,
+                "max_steps_per_run": state.max_steps_per_run,
+            },
+        )
+        return aborted
 
     def _update_task_and_checkpoint(
         self,

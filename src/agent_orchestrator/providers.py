@@ -31,8 +31,26 @@ from agent_orchestrator.types import (
 )
 
 
-class ProviderTransientError(RuntimeError):
+class ProviderError(RuntimeError):
+    """Raised when an external provider call fails, with explicit retryability."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.status_code = status_code
+
+
+class ProviderTransientError(ProviderError):
     """Raised when a specialist provider call hits a transient failure or fault."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message, retryable=True, status_code=status_code)
 
 
 class ProviderConfigError(RuntimeError):
@@ -870,13 +888,42 @@ class EnvAdapterProvider(DeterministicOfflineProvider):
         )
         try:
             with urllib.request.urlopen(req, timeout=20.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.URLError as exc:
-            raise ProviderTransientError(f"External provider request failed: {exc}") from exc
+                raw_body = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            # 429 rate limits and 5xx server errors are transient; other 4xx (auth/bad request)
+            # are permanent configuration or payload errors and must not burn retry budget.
+            retryable = exc.code == 429 or 500 <= exc.code < 600
+            raise ProviderError(
+                f"External provider HTTP {exc.code}: {exc.reason}",
+                retryable=retryable,
+                status_code=exc.code,
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise ProviderError(
+                f"External provider request failed: {exc}",
+                retryable=True,
+            ) from exc
 
-        if self.backend == "openai":
-            return str(data["choices"][0]["message"]["content"]).strip()
-        return str(data["candidates"][0]["content"]["parts"][0]["text"]).strip()
+        try:
+            data = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            snippet = raw_body[:200]
+            raise ProviderError(
+                f"External provider returned invalid JSON: {exc.msg} (body={snippet!r})",
+                retryable=False,
+            ) from exc
+
+        try:
+            if self.backend == "openai":
+                return str(data["choices"][0]["message"]["content"]).strip()
+            return str(data["candidates"][0]["content"]["parts"][0]["text"]).strip()
+        except (KeyError, IndexError, TypeError) as exc:
+            snippet = raw_body[:200]
+            raise ProviderError(
+                f"External provider response missing expected fields ({type(exc).__name__}): "
+                f"{exc} (body={snippet!r})",
+                retryable=False,
+            ) from exc
 
     def compose_email_draft(
         self,
