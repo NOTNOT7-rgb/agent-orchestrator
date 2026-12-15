@@ -399,3 +399,40 @@ def test_offline_catalog_size_uniqueness_and_env_provider_guard(
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     with pytest.raises(ProviderConfigError):
         EnvAdapterProvider("gemini")
+
+
+def test_gemini_provider_sends_api_key_in_header_not_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import urllib.request
+
+    secret_key = "test-gemini-secret-xyz"
+    monkeypatch.setenv("GEMINI_API_KEY", secret_key)
+    captured: dict[str, object] = {}
+
+    class _FakeResp:
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(
+                {"candidates": [{"content": {"parts": [{"text": "Hello from Gemini"}]}}]}
+            ).encode("utf-8")
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        captured["url"] = req.full_url
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    provider = EnvAdapterProvider("gemini")
+    text = provider._generate_text("Say hello")
+
+    assert text == "Hello from Gemini"
+    assert secret_key not in str(captured["url"])
+    assert "?key=" not in str(captured["url"])
+    assert captured["headers"]["x-goog-api-key"] == secret_key  # type: ignore[index]

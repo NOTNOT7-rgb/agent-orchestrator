@@ -854,10 +854,13 @@ class EnvAdapterProvider(DeterministicOfflineProvider):
         else:
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{self.model_name}:generateContent?key={self.api_key}"
+                f"{self.model_name}:generateContent"
             )
             payload = {"contents": [{"parts": [{"text": prompt}]}]}
-            headers = {"Content-Type": "application/json"}
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": self.api_key,
+            }
 
         req = urllib.request.Request(
             url,
