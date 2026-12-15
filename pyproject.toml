@@ -1,0 +1,29 @@
+[project]
+name = "agent-orchestrator"
+version = "0.1.0"
+description = "Guardrailed multi-agent orchestration system with typed state machine, 3-tier SQLite memory, HITL gates, and observability"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.14.4",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
+
+[project.scripts]
+agent-orchestrator = "agent_orchestrator.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

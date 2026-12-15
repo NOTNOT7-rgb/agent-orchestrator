@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.agent_orchestrator/
+*.db
+*.db-shm
+*.db-wal

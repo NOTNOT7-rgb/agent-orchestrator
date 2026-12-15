@@ -1,0 +1,401 @@
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import pytest
+
+from agent_orchestrator.db import Database
+from agent_orchestrator.hitl import HITLGateManager
+from agent_orchestrator.memory import (
+    EMBEDDING_DIM,
+    EpisodicMemory,
+    EpisodicRecord,
+    LongTermMemory,
+    ShortTermMemory,
+    cosine_similarity,
+    embed_text,
+    pack_embedding,
+    unpack_embedding,
+)
+from agent_orchestrator.observability import TraceLogger
+from agent_orchestrator.providers import (
+    OFFLINE_CATALOG,
+    DeterministicOfflineProvider,
+    EnvAdapterProvider,
+    ProviderConfigError,
+)
+from agent_orchestrator.tools import (
+    ApprovalRequiredError,
+    GuardedToolExecutor,
+    GuardrailError,
+    KillSwitchActiveError,
+    ToolCapExceededError,
+    ToolPermissionError,
+    build_default_registry,
+    get_kill_switch,
+    set_kill_switch,
+)
+from agent_orchestrator.types import (
+    AgentRole,
+    DomainName,
+    DraftId,
+    EmailDraft,
+    EventType,
+    HumanAction,
+    IdempotencyKey,
+    LeadId,
+    QualifiedLead,
+    RunId,
+    RunState,
+    RunStatus,
+    TaskId,
+    TaskNode,
+    ToolPolicy,
+)
+
+
+def _setup_runtime(
+    tmp_path: Path,
+    *,
+    policy_overrides: dict[str, ToolPolicy] | None = None,
+    max_steps_per_run: int = 200,
+) -> tuple[
+    Database,
+    TraceLogger,
+    ShortTermMemory,
+    HITLGateManager,
+    GuardedToolExecutor,
+    RunState,
+]:
+    db = Database(tmp_path / "test.db")
+    traces = TraceLogger(db, tmp_path / "traces")
+    stm = ShortTermMemory(db)
+    hitl = HITLGateManager(db, stm, traces)
+    provider = DeterministicOfflineProvider()
+    registry = build_default_registry(provider, policy_overrides=policy_overrides)
+    executor = GuardedToolExecutor(db, registry, traces, max_steps_per_run=max_steps_per_run)
+
+    t_res = TaskNode(task_id=TaskId("res_1"), name="Research", role=AgentRole.RESEARCH)
+    t_send = TaskNode(
+        task_id=TaskId("send_1"),
+        name="Dispatch",
+        role=AgentRole.DISPATCHER,
+        requires_approval=True,
+    )
+    state = RunState(
+        run_id=RunId("run_test_1"),
+        goal="Test guardrails",
+        tasks={t_res.task_id: t_res, t_send.task_id: t_send},
+    )
+    stm.save_checkpoint(state)
+    return db, traces, stm, hitl, executor, state
+
+
+def _sample_draft(domain: str = "aetherscale.io") -> EmailDraft:
+    return EmailDraft(
+        draft_id=DraftId("draft_001"),
+        lead_id=LeadId("lead_001"),
+        company_name="AetherScale Systems",
+        domain=DomainName(domain),
+        recipient_name="Maya Chen",
+        recipient_title="VP of Infrastructure",
+        recipient_email="maya.chen@aetherscale.io",
+        subject="AetherScale multi-region reliability",
+        body="Hi Maya, quick note on cluster reliability.",
+    )
+
+
+def test_tool_role_permissions_enforced(tmp_path: Path) -> None:
+    _, _, _, _, executor, state = _setup_runtime(tmp_path)
+
+    with pytest.raises(ToolPermissionError):
+        executor.execute(
+            run_id=state.run_id,
+            task_id=TaskId("res_1"),
+            agent_role=AgentRole.RESEARCH,
+            tool_name="send_email",
+            args={"draft": _sample_draft().model_dump(mode="json")},
+        )
+
+    with pytest.raises(ToolPermissionError):
+        executor.execute(
+            run_id=state.run_id,
+            task_id=TaskId("res_1"),
+            agent_role=AgentRole.DRAFTING,
+            tool_name="search_companies",
+            args={"query": "SaaS"},
+        )
+
+
+def test_tool_call_caps_enforced(tmp_path: Path) -> None:
+    provider = DeterministicOfflineProvider()
+    base_policy = build_default_registry(provider).get("fetch_company_profile").policy
+    capped = base_policy.model_copy(update={"max_calls_per_task": 2, "max_calls_per_run": 3})
+    _, _, _, _, executor, state = _setup_runtime(
+        tmp_path, policy_overrides={"fetch_company_profile": capped}
+    )
+
+    for domain in ("aetherscale.io", "vektordb.ai"):
+        executor.execute(
+            run_id=state.run_id,
+            task_id=TaskId("res_1"),
+            agent_role=AgentRole.RESEARCH,
+            tool_name="fetch_company_profile",
+            args={"domain": domain},
+        )
+
+    with pytest.raises(ToolCapExceededError):
+        executor.execute(
+            run_id=state.run_id,
+            task_id=TaskId("res_1"),
+            agent_role=AgentRole.RESEARCH,
+            tool_name="fetch_company_profile",
+            args={"domain": "sentinelmesh.com"},
+        )
+
+
+def test_send_email_requires_matching_human_approval_and_blocks_tampering(
+    tmp_path: Path,
+) -> None:
+    db, _, _, hitl, executor, state = _setup_runtime(tmp_path)
+    draft = _sample_draft()
+    draft_dict = draft.model_dump(mode="json")
+
+    with pytest.raises(ApprovalRequiredError):
+        executor.execute(
+            run_id=state.run_id,
+            task_id=TaskId("send_1"),
+            agent_role=AgentRole.DISPATCHER,
+            tool_name="send_email",
+            args={"draft": draft_dict},
+            idempotency_key=IdempotencyKey("k1"),
+        )
+
+    proposed = {"task_id": "send_1", "tool": "send_email", "draft_count": 1, "drafts": [draft_dict]}
+    state, gate = hitl.open_irreversible_gate(
+        state,
+        TaskId("send_1"),
+        proposed,
+        summary="Approve 1 email",
+    )
+    state, _ = hitl.submit_decision(
+        state.run_id,
+        HumanAction.APPROVE,
+        gate_id=gate.gate_id,
+        payload_digest=gate.payload_digest,
+    )
+
+    tampered_dict = dict(draft_dict)
+    tampered_dict["recipient_email"] = "attacker@evil.example"
+    with pytest.raises(ApprovalRequiredError):
+        executor.execute(
+            run_id=state.run_id,
+            task_id=TaskId("send_1"),
+            agent_role=AgentRole.DISPATCHER,
+            tool_name="send_email",
+            args={"draft": tampered_dict},
+            idempotency_key=IdempotencyKey("k_tampered"),
+        )
+
+    res = executor.execute(
+        run_id=state.run_id,
+        task_id=TaskId("send_1"),
+        agent_role=AgentRole.DISPATCHER,
+        tool_name="send_email",
+        args={"draft": draft_dict},
+        idempotency_key=IdempotencyKey("k_valid"),
+    )
+    assert res.replayed is False
+    assert res.output["receipt"]["recipient_email"] == "maya.chen@aetherscale.io"
+
+    with db.connect() as conn:
+        sent_rows = conn.execute(
+            "SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'send_email';"
+        ).fetchone()[0]
+    assert sent_rows == 1
+
+
+def test_send_email_idempotency_ledger_prevents_double_send(tmp_path: Path) -> None:
+    db, _, _, hitl, executor, state = _setup_runtime(tmp_path)
+    draft_dict = _sample_draft().model_dump(mode="json")
+    proposed = {"task_id": "send_1", "tool": "send_email", "draft_count": 1, "drafts": [draft_dict]}
+    state, gate = hitl.open_irreversible_gate(
+        state, TaskId("send_1"), proposed, summary="Approve email"
+    )
+    hitl.submit_decision(state.run_id, HumanAction.APPROVE, gate_id=gate.gate_id)
+
+    ikey = IdempotencyKey("run_test_1:send_1:send_email:draft_001")
+    first = executor.execute(
+        run_id=state.run_id,
+        task_id=TaskId("send_1"),
+        agent_role=AgentRole.DISPATCHER,
+        tool_name="send_email",
+        args={"draft": draft_dict},
+        idempotency_key=ikey,
+    )
+    second = executor.execute(
+        run_id=state.run_id,
+        task_id=TaskId("send_1"),
+        agent_role=AgentRole.DISPATCHER,
+        tool_name="send_email",
+        args={"draft": draft_dict},
+        idempotency_key=ikey,
+    )
+    assert first.replayed is False
+    assert second.replayed is True
+    assert second.output["receipt"]["receipt_id"] == first.output["receipt"]["receipt_id"]
+    assert second.output["receipt"]["status"] == "replayed"
+
+    with db.connect() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM tool_executions;").fetchone()[0]
+    assert count == 1
+
+    different_args = dict(draft_dict)
+    different_args["subject"] = "Different subject"
+    with pytest.raises(GuardrailError):
+        executor.execute(
+            run_id=state.run_id,
+            task_id=TaskId("send_1"),
+            agent_role=AgentRole.DISPATCHER,
+            tool_name="send_email",
+            args={"draft": different_args},
+            idempotency_key=ikey,
+        )
+
+
+def test_kill_switch_blocks_tool_execution_and_logs_event(tmp_path: Path) -> None:
+    db, traces, _, _, executor, state = _setup_runtime(tmp_path)
+    set_kill_switch(db, True, reason="Emergency stop")
+    assert get_kill_switch(db) == (True, "Emergency stop")
+
+    with pytest.raises(KillSwitchActiveError):
+        executor.execute(
+            run_id=state.run_id,
+            task_id=TaskId("res_1"),
+            agent_role=AgentRole.RESEARCH,
+            tool_name="search_companies",
+            args={"query": "SaaS"},
+        )
+
+    events = traces.read_trace(state.run_id, event_type=EventType.KILL_SWITCH_TRIGGERED)
+    assert len(events) == 1
+    assert events[0].details["reason"] == "Emergency stop"
+
+
+def test_three_tier_memory_and_deterministic_embeddings(tmp_path: Path) -> None:
+    v1 = embed_text("B2B cloud infrastructure kubernetes reliability")
+    v2 = embed_text("B2B cloud infrastructure kubernetes reliability")
+    v_related = embed_text("cloud kubernetes reliability devtools")
+    v_unrelated = embed_text("chocolate croissant bakery recipe")
+
+    assert len(v1) == EMBEDDING_DIM
+    assert v1 == v2
+    assert math.isclose(math.sqrt(sum(x * x for x in v1)), 1.0, rel_tol=1e-5)
+    assert math.isclose(cosine_similarity(v1, v2), 1.0, rel_tol=1e-5)
+    assert cosine_similarity(v1, v_related) > cosine_similarity(v1, v_unrelated)
+
+    unpacked = unpack_embedding(pack_embedding(v1))
+    assert math.isclose(cosine_similarity(v1, unpacked), 1.0, rel_tol=1e-5)
+
+    db = Database(tmp_path / "mem.db")
+    stm = ShortTermMemory(db)
+    episodic = EpisodicMemory(db)
+    ltm = LongTermMemory(db)
+
+    r1 = RunState(run_id=RunId("run_m1"), goal="Find 20 qualified leads and draft outreach emails")
+    r2 = RunState(run_id=RunId("run_m2"), goal="Quarterly finance audit")
+    stm.save_checkpoint(r1)
+    stm.save_checkpoint(r2)
+    assert stm.load_checkpoint(r1.run_id) is not None
+
+    episodic.record_run(
+        EpisodicRecord(
+            run_id=r1.run_id,
+            goal=r1.goal,
+            status=RunStatus.COMPLETED,
+            summary="Contacted 2 SaaS domains",
+            contacted_domains=[DomainName("aetherscale.io"), DomainName("vektordb.ai")],
+            insights=["Reliability hooks resonate with DevOps VPs"],
+            lead_count=2,
+            drafts_count=2,
+            sent_count=2,
+            total_cost_usd=0.01,
+        )
+    )
+    episodic.record_run(
+        EpisodicRecord(
+            run_id=r2.run_id,
+            goal=r2.goal,
+            status=RunStatus.COMPLETED,
+            summary="Audit done",
+            contacted_domains=[],
+            insights=["Audit checklist"],
+            lead_count=0,
+            drafts_count=0,
+            sent_count=0,
+            total_cost_usd=0.0,
+        )
+    )
+    recalled_eps = episodic.recall_recent("Find 20 qualified leads", limit=2)
+    assert recalled_eps[0].run_id == r1.run_id
+    assert episodic.list_contacted_domains() == ["aetherscale.io", "vektordb.ai"]
+
+    ltm.add_memory(
+        "Kubernetes multi-region failover cost drift resonates with infrastructure leaders",
+        namespace="industry_insight",
+    )
+    ltm.add_memory(
+        "AetherScale Systems cloud infrastructure account",
+        namespace="contacted_lead",
+        domain="aetherscale.io",
+    )
+    ltm.add_memory(
+        "VektorDB Labs hybrid search infrastructure",
+        namespace="contacted_lead",
+        domain="vektordb.ai",
+    )
+
+    insight_hits = ltm.search("kubernetes cloud failover", namespace="industry_insight", top_k=3)
+    assert len(insight_hits) == 1
+    assert "Kubernetes" in insight_hits[0].content
+
+    filtered_leads = ltm.search(
+        "cloud infrastructure",
+        namespace="contacted_lead",
+        exclude_domains={"aetherscale.io"},
+    )
+    assert [hit.domain for hit in filtered_leads] == ["vektordb.ai"]
+
+    ltm.upsert_lead(
+        QualifiedLead(
+            lead_id=LeadId("lead_001"),
+            company_name="AetherScale Systems",
+            domain=DomainName("aetherscale.io"),
+            industry="Cloud Infrastructure",
+            employee_count=240,
+            headquarters="San Francisco, CA",
+            funding_stage="Series B",
+            fit_score=0.94,
+            qualification_reason="High fit",
+        ),
+        status="contacted",
+        run_id=r1.run_id,
+        increment_contact=True,
+    )
+    assert ltm.list_contacted_domains() == ["aetherscale.io"]
+    assert ltm.list_leads(status="contacted")[0].contact_count == 1
+
+
+def test_offline_catalog_size_uniqueness_and_env_provider_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert len(OFFLINE_CATALOG) >= 48
+    ids = {rec.lead_id for rec in OFFLINE_CATALOG.values()}
+    emails = {rec.decision_maker_email for rec in OFFLINE_CATALOG.values()}
+    assert len(ids) == len(OFFLINE_CATALOG)
+    assert len(emails) == len(OFFLINE_CATALOG)
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(ProviderConfigError):
+        EnvAdapterProvider("gemini")
