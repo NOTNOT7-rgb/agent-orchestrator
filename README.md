@@ -1,126 +1,95 @@
-# Agent Orchestration System
+# agent-orchestrator
 
-Guardrailed multi-agent supervisor in Python 3.12 backed by SQLite and JSONL trace logs. Demonstrated on a 20-lead company research and outreach workflow.
+A Python orchestrator for multi-step agent workflows with an execution-time-verified human approval gate.
 
-## Architecture
+## Quickstart
 
-```mermaid
-flowchart LR
-    M["Tier 2 Episodic + Tier 3 SQLite Vector Memory"] --> S["Supervisor (6-state typed DAG)"]
-    S --> R["Research Batches (2 x 10 leads)"]
-    R --> DM["Deterministic Merge + Dedupe"]
-    DM --> E["Enrichment Batches (2 x 10 leads)"]
-    E --> D["Drafting Agent (personalized emails)"]
-    D --> H["Mandatory HITL Gate (SHA-256 digest)"]
-    H -->|approve| X["GuardedToolExecutor (send_email)"]
-    X --> O["SQLite + JSONL Traces & Metrics"]
-    X --> M
+```bash
+pip install agent-orchestrator
+agent-orchestrator demo --auto-approve
+# or: uvx --from . agent-orchestrator demo --auto-approve
 ```
 
-See [docs/design.md](docs/design.md) for the Shape A vs Shape B architecture comparison and the three enforced domain invariants.
+### Expected output
 
-## Verified run metrics
-
-Measured from three sequential CLI runs on `D:\Agent Orchestration System\.agent_orchestrator\orchestrator.db`, covering one happy path, one memory-recall run, and one injected-failure escalation resolved via human intervention:
-
-| Metric | Measured value | Notes |
-| --- | --- | --- |
-| Runs executed | `3` | All 3 completed after HITL approvals |
-| Tasks completed | `18 of 18` | `100.00%` task success rate |
-| Retries | `3` (`0.167` per task) | Triggered by `--fault enrich_batch_1:3` |
-| Human escalations | `4` (`0.222` rate) | 3 irreversible email gates and 1 retry exhaustion |
-| Average and p95 latency | `526.157 ms` / `786.016 ms` | Real wall-clock timing via `time.perf_counter()` |
-| Synthetic tokens | `23,087` in, `51,491` out | Estimated by `count_tokens` in offline mode |
-| Synthetic cost | `$0.088780` total, `$0.029593` per run | Estimated via `PRICING_PER_1M_TOKENS` with zero real API spend |
-
-## Sample HITL trace
-
-Excerpt from an actual run trace showing the mandatory pre-dispatch `hitl_paused` event and operator `hitl_resumed` approval bound to the same SHA-256 `payload_digest`:
-
-```json
-{"event_id":"evt_5630e8c557c7","run_id":"run_931b1f994742","task_id":"send_outreach","agent_role":"dispatcher","event_type":"hitl_paused","timestamp":"2026-12-15T14:54:41.415466Z","details":{"gate_id":"gate_19c54b758569","reason":"irreversible_action","payload_digest":"67e22f385bf95caa685cb19ce55961e219503740b5b4eced931b8489cb155fb4","allowed_actions":["approve","reject","abort"],"summary":"Approve external dispatch of 20 outreach emails for run run_931b1f994742"}}
-{"event_id":"evt_7d2d757b2c0a","run_id":"run_931b1f994742","task_id":"send_outreach","agent_role":"dispatcher","event_type":"hitl_resumed","timestamp":"2026-12-15T14:54:42.853258Z","details":{"gate_id":"gate_19c54b758569","decision_id":"dec_88cab8360e15","action":"approve","reviewer":"operator","payload_digest":"67e22f385bf95caa685cb19ce55961e219503740b5b4eced931b8489cb155fb4"}}
+```text
+[demo] Started offline run run_6e4c72dd98bf (DeterministicOfflineProvider)
+  -> research_batch_1: pending -> running
+  -> research_batch_1: running -> completed
+  -> research_batch_2: pending -> running
+  -> research_batch_2: running -> completed
+  -> enrich_batch_1: pending -> running
+  -> enrich_batch_1: running -> completed
+  -> enrich_batch_2: pending -> running
+  -> enrich_batch_2: running -> completed
+  -> draft_emails: pending -> running
+  -> draft_emails: running -> completed
+  -> send_outreach: pending -> awaiting_human
+[gate] Opened gate_361f9eaa17ad (irreversible_action) digest=67e22f385bf95caa685cb19ce55961e219503740b5b4eced931b8489cb155fb4
+[next] agent-orchestrator approve run_6e4c72dd98bf --digest 67e22f385bf95caa685cb19ce55961e219503740b5b4eced931b8489cb155fb4 --resume
+[demo] Auto-approved gate gate_361f9eaa17ad; resuming run_6e4c72dd98bf...
+  -> send_outreach: awaiting_human -> pending
+  -> send_outreach: pending -> running
+  -> send_outreach: running -> completed
+[done] Run finished: status=completed
+--- Summary ---
+Run:       run_6e4c72dd98bf (status=completed)
+Tasks:     6/6 completed
+Gates:     1 opened
+Receipts:  20 simulated emails sent
+Duration:  3335.0 ms (offline)
 ```
 
-`GuardedToolExecutor` verifies that persisted digest against every email payload before `send_email` runs and records `idempotency_key` entries in SQLite so resumed runs never double-send.
+## What this is / What this is NOT
 
-```mermaid
-sequenceDiagram
-    actor You
-    participant CLI as agent-orchestrator CLI
-    participant Sup as Supervisor
-    participant DB as SQLite Memory and Gates
-    participant Tools as GuardedToolExecutor
+**What this is:**
+- A deterministic, sequential 6-step B2B lead-research and outreach pipeline with typed Pydantic v2 models (`StrictModel`).
+- A SQLite-backed state machine (`pending`, `running`, `retrying`, `awaiting_human`, `completed`, `failed`) with transactional checkpoints across CLI restarts.
+- An execution-time SHA-256 HITL approval gate and tool-boundary guard (`GuardedToolExecutor`).
 
-    You->>CLI: run --goal "Find 20 qualified leads..."
-    CLI->>Sup: start_run()
-    Sup->>DB: Recall past runs and contacted domains
-    Sup->>Tools: Run research, enrichment, and drafting tools
-    Sup->>DB: Save checkpoint and open gate with SHA-256 digest
-    CLI-->>You: Paused (awaiting_human)
+**What this is NOT:**
+- **Not a general DAG engine:** `_build_initial_state()` hardcodes a fixed 6-node pipeline; no API or CLI flag accepts an arbitrary custom graph.
+- **Not concurrent:** `Supervisor._execute_loop()` runs one ready task at a time in a single process.
+- **Not an LLM planner:** Planning, research, enrichment, and dispatch are deterministic Python over a 54-company offline catalog; an optional LLM (`ORCHESTRATOR_PROVIDER=gemini|openai`) is used only to rewrite `EmailDraft.body`.
 
-    You->>CLI: inspect-gate run_id
-    CLI->>DB: Load gate summary and draft previews
-    CLI-->>You: Show 20 drafts and payload_digest
+## Concepts
 
-    You->>CLI: approve run_id --digest hash --resume
-    CLI->>DB: Save HumanDecision(approve)
-    CLI->>Sup: resume_run()
-    Sup->>Tools: send_email (verifies digest and idempotency key)
-    Sup->>DB: Save episode, lead registry, and trace log
-    CLI-->>You: Completed (20 emails sent, 0 duplicates)
-```
+- **Task graph:** Fixed 6-stage pipeline (`research_batch_1`, `research_batch_2` -> `enrich_batch_1`, `enrich_batch_2` -> `draft_emails` -> `send_outreach`) governed by `ALLOWED_TRANSITIONS` in `state_machine.py`.
+- **HITL gate:** `HITLGateManager` pauses `irreversible_action` and `retry_exhausted` tasks in SQLite (`human_gates` / `human_decisions`) with a SHA-256 `payload_digest`.
+- **3-tier memory:** SQLite-backed 3-tier memory with FTS5 lexical search (BM25): Tier 1 (`ShortTermMemory` checkpoints), Tier 2 (`EpisodicMemory` run history), and Tier 3 (`LongTermMemory` FTS5 + `lead_registry`).
+- **Tool executor:** `GuardedToolExecutor` enforces kill switches, role permissions, per-task/per-run call caps, approval digest checks, and two-phase SQLite idempotency.
 
-See [docs/design.md](docs/design.md) for the full end-to-end flowchart covering retries, interventions, and kill-switch paths.
+See [docs/design.md](docs/design.md) for architecture diagrams and domain invariants.
 
-## Modules
+## Recipes
 
-- `src/agent_orchestrator/types.py` defines branded IDs, strict Pydantic v2 models, and `compute_payload_digest`.
-- `src/agent_orchestrator/state_machine.py` enforces `ALLOWED_TRANSITIONS` over `pending`, `running`, `retrying`, `awaiting_human`, `completed`, and `failed`.
-- `src/agent_orchestrator/supervisor.py` schedules the batched DAG, merges specialist outputs deterministically, and checkpoints every transition.
-- `src/agent_orchestrator/memory.py` implements `ShortTermMemory` checkpoints, `EpisodicMemory` run history, and `LongTermMemory` 128-dim SQLite vector search plus `lead_registry`.
-- `src/agent_orchestrator/tools.py` enforces role permissions, step caps, kill switches, idempotency replay, and approval digest checks.
-- `src/agent_orchestrator/hitl.py` manages `irreversible_action` and `retry_exhausted` pause gates and human decisions.
-- `src/agent_orchestrator/observability.py` writes SQLite and append-only JSONL traces and computes summary metrics.
-- `src/agent_orchestrator/providers.py` provides `DeterministicOfflineProvider` with 54 accounts and fault injection, plus optional live adapters.
+- [examples/01_quickstart.py](examples/01_quickstart.py) — programmatic equivalent of `demo` using `Supervisor`.
+- [examples/02_custom_task.py](examples/02_custom_task.py) — gating a `TaskNode(requires_approval=True)` with `HITLGateManager` and `GuardedToolExecutor`.
+- [examples/03_custom_provider.py](examples/03_custom_provider.py) — subclassing `DeterministicOfflineProvider` offline with no API key.
 
-## Quick start and commands
+## Verification
 
-Run inside `D:\Agent Orchestration System`:
+Verified in 60s: 35 tests pass offline, no API key required (`uv run pytest`).
 
-```powershell
-# Install and run lint + tests
-uv sync
-uv run ruff check src tests
-uv run pytest -v
+## Design choices
 
-# 1. Start a happy-path run (pauses at HITL gate with 20 drafted emails)
-uv run agent-orchestrator run --goal "Find 20 qualified leads and draft outreach emails"
+- No telemetry; local SQLite only (`runs`, `run_checkpoints`, `task_nodes`, `episodic_runs`, `long_term_memories`, `human_gates`, `human_decisions`, `tool_executions`, `trace_events`).
+- Approval digest is recomputed at execution time — stale approvals or tampered payloads are rejected.
+- Tool-layer idempotency via SQLite `tool_executions` (deterministic default key `run_id:task_id:tool_name:args_hash[:16]`; two-phase `intent` -> `completed`/`failed` writes).
+- Kill switch (`system_controls`) is checked at run start, every supervisor loop iteration, and each tool call.
+- Provider errors are classified (`retryable` vs non-retryable `ProviderError`) with fixed backoff (`0.5s`, `1.0s`) on retryable errors only.
+- Full audit trail: `trace_events` SQLite table plus per-run append-only JSONL files.
 
-# 2. Inspect and approve the pending gate, then resume
-uv run agent-orchestrator inspect-gate <run_id>
-uv run agent-orchestrator approve <run_id> --digest <payload_digest> --resume
+## Known limitations
 
-# 3. Simulate specialist failure past retry limit, then intervene and resume
-uv run agent-orchestrator run --max-retries 2 --fault enrich_batch_1:3
-uv run agent-orchestrator intervene <run_id> --action grant_retry_override --extra-retries 1 --resume
+> **Note:** `LongTermMemory.search()` uses **lexical search (SQLite FTS5 BM25)**, not semantic vector embeddings. Synonym/paraphrase queries without shared tokens will not match.
 
-# 4. Inspect memory, traces, and aggregated metrics
-uv run agent-orchestrator memory --query "cloud infrastructure"
-uv run agent-orchestrator trace <run_id> --source jsonl
-uv run agent-orchestrator metrics
-```
+See [AUDIT.md](AUDIT.md) for the full production-readiness audit, remaining open risks (such as prompt-injection delimiting, per-tool timeouts, and empty-lead completion), and what this should not be connected to yet.
 
-## Offline catalog and synthetic metrics
+## Help
 
-`OFFLINE_CATALOG` in `src/agent_orchestrator/providers.py` holds 54 unique B2B accounts across partitions A and B, and sequential runs sharing one SQLite database exclude previously contacted domains from `lead_registry`, so cumulative contacts cap at 54 rather than repeating domains.
+Report bugs or open questions at <https://github.com/NOTNOT7-rgb/agent-orchestrator/issues>.
 
-Under the default `DeterministicOfflineProvider`, token counts, USD cost estimates from `PRICING_PER_1M_TOKENS` and `count_tokens`, and simulated email sends are synthetic deterministic values rather than real API spend. Local `latency_ms` measures wall-clock execution via `time.perf_counter()`. Real LLM token spend applies only when `ORCHESTRATOR_PROVIDER` is explicitly set to `gemini` with `GEMINI_API_KEY`, or `openai` with `OPENAI_API_KEY`.
+## License
 
-## Environment
-
-Verified local environment:
-
-- Python `3.12.16`
-- `uv` `0.13.6`
-- SQLite `3.53.1` via `uv run python -c "import sqlite3; print(sqlite3.sqlite_version)"`
+MIT — see [LICENSE](LICENSE).

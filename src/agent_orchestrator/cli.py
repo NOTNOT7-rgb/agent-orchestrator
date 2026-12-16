@@ -4,6 +4,8 @@ import argparse
 import json
 import os
 import sys
+import tempfile
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -187,6 +189,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_memory.add_argument("--query", default=None, help="Semantic similarity query text.")
     p_memory.add_argument("--namespace", default=None, help="Semantic memory namespace filter.")
     p_memory.add_argument("--top-k", type=int, default=5, help="Top semantic hits to return.")
+
+    p_demo = sub.add_parser(
+        "demo",
+        parents=[common],
+        help="Run a self-contained offline demo (no API key required).",
+    )
+    p_demo.add_argument(
+        "--goal",
+        default="Find 20 qualified leads and draft outreach emails",
+        help="Workflow goal prompt.",
+    )
+    p_demo.add_argument(
+        "--auto-approve",
+        action="store_true",
+        help="Automatically approve the HITL gate and complete the run.",
+    )
 
     return parser
 
@@ -495,6 +513,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit(out, as_json=as_json, summary=text)
             return 0
 
+        if args.command == "demo":
+            return _run_demo(
+                goal=args.goal,
+                auto_approve=bool(args.auto_approve),
+                db_override=getattr(args, "db", None),
+                traces_override=getattr(args, "traces_dir", None),
+                as_json=as_json,
+            )
+
         parser.error(f"Unknown command: {args.command}")
         return 2
     except Exception as exc:
@@ -503,3 +530,90 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(f"Error ({type(exc).__name__}): {exc}", file=sys.stderr)
         return 1
+
+
+def _run_demo(
+    *,
+    goal: str,
+    auto_approve: bool,
+    db_override: str | None,
+    traces_override: str | None,
+    as_json: bool,
+) -> int:
+    started = time.perf_counter()
+    prev_provider = os.environ.pop("ORCHESTRATOR_PROVIDER", None)
+    try:
+        with tempfile.TemporaryDirectory(prefix="agent_orch_demo_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            demo_db = Path(db_override) if db_override else tmp_path / "demo.db"
+            demo_traces = Path(traces_override) if traces_override else tmp_path / "traces"
+
+            sup = Supervisor(demo_db, demo_traces)
+            state = sup.start_run(goal)
+            gate = state.active_gate
+
+            if not as_json:
+                print(f"[demo] Started offline run {state.run_id} (DeterministicOfflineProvider)")
+                for ev in sup.trace_logger.read_trace(state.run_id):
+                    if ev.event_type == EventType.STATE_TRANSITION:
+                        frm = ev.details.get("from_status")
+                        to = ev.details.get("to_status")
+                        print(f"  -> {ev.task_id}: {frm} -> {to}")
+                    elif ev.event_type == EventType.HITL_PAUSED:
+                        print(
+                            f"[gate] Opened {ev.details['gate_id']} "
+                            f"({ev.details['reason']}) digest={ev.details['payload_digest']}"
+                        )
+                if gate is not None:
+                    print(
+                        f"[next] agent-orchestrator approve {state.run_id} "
+                        f"--digest {gate.payload_digest} --resume"
+                    )
+
+            seen_count = len(sup.trace_logger.read_trace(state.run_id))
+            if auto_approve and gate is not None:
+                sup.hitl.submit_decision(
+                    state.run_id,
+                    HumanAction.APPROVE,
+                    gate_id=gate.gate_id,
+                    reviewer="demo-auto",
+                    note="Auto-approved via demo --auto-approve",
+                    payload_digest=gate.payload_digest,
+                )
+                state = sup.resume_run(state.run_id)
+                if not as_json:
+                    print(f"[demo] Auto-approved gate {gate.gate_id}; resuming {state.run_id}...")
+                    for ev in sup.trace_logger.read_trace(state.run_id)[seen_count:]:
+                        if ev.event_type == EventType.STATE_TRANSITION:
+                            frm = ev.details.get("from_status")
+                            to = ev.details.get("to_status")
+                            print(f"  -> {ev.task_id}: {frm} -> {to}")
+                        elif ev.event_type == EventType.RUN_FINISHED:
+                            print(f"[done] Run finished: status={ev.details.get('status')}")
+
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            metrics = sup.metrics.summarize(state.run_id)
+            if as_json:
+                _emit(
+                    {
+                        "run": state.model_dump(mode="json"),
+                        "metrics": metrics.model_dump(mode="json"),
+                        "duration_ms": duration_ms,
+                    },
+                    as_json=True,
+                    summary="",
+                )
+            else:
+                receipts = (state.tasks[state.task_order[-1]].output_payload or {}).get(
+                    "receipts", []
+                )
+                print("--- Summary ---")
+                print(f"Run:       {state.run_id} (status={state.status.value})")
+                print(f"Tasks:     {metrics.completed_tasks}/{metrics.total_tasks} completed")
+                print(f"Gates:     {metrics.human_escalations} opened")
+                print(f"Receipts:  {len(receipts)} simulated emails sent")
+                print(f"Duration:  {duration_ms:.1f} ms (offline)")
+            return 0
+    finally:
+        if prev_provider is not None:
+            os.environ["ORCHESTRATOR_PROVIDER"] = prev_provider
