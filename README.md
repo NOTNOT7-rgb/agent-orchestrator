@@ -5,9 +5,9 @@ A Python orchestrator for multi-step agent workflows with an execution-time-veri
 ## Quickstart
 
 ```bash
-pip install agent-orchestrator
-agent-orchestrator demo --auto-approve
-# or: uvx --from . agent-orchestrator demo --auto-approve
+git clone https://github.com/NOTNOT7-rgb/agent-orchestrator.git
+cd agent-orchestrator
+uv run agent-orchestrator demo --auto-approve
 ```
 
 ### Expected output
