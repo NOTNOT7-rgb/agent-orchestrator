@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from typing import Any
-from uuid import uuid4
 
 from agent_orchestrator.db import Database
 from agent_orchestrator.observability import TraceLogger
@@ -47,6 +46,10 @@ class ApprovalRequiredError(GuardrailError):
 
 class UnknownToolError(GuardrailError):
     """Raised when an agent attempts to invoke an unregistered tool."""
+
+
+class IdempotencyOutcomeUnknownError(GuardrailError):
+    """Raised when an 'intent' row exists without completion (crashed mid-flight)."""
 
 
 class ToolSpec:
@@ -291,32 +294,33 @@ class GuardedToolExecutor:
                 f"Role {agent_role.value!r} is not permitted to invoke {tool_name!r}"
             )
 
-        effective_key = idempotency_key or IdempotencyKey(
-            f"{run_id}:{task_id}:{tool_name}:{uuid4().hex[:12]}"
-        )
         args_for_hash = dict(args)
         args_for_hash.pop("idempotency_key", None)
         args_hash = compute_payload_digest(args_for_hash)
+        # Derive a deterministic default key from (run_id, task_id, tool_name, args_hash)
+        # so omitted idempotency_key still deduplicates identical retries/replays.
+        effective_key = idempotency_key or IdempotencyKey(
+            f"{run_id}:{task_id}:{tool_name}:{args_hash[:16]}"
+        )
 
-        if idempotency_key is not None:
-            replay = self._check_idempotency_replay(
-                idempotency_key=effective_key,
-                args_hash=args_hash,
-                tool_name=tool_name,
+        replay = self._check_idempotency_replay(
+            idempotency_key=effective_key,
+            args_hash=args_hash,
+            tool_name=tool_name,
+        )
+        if replay is not None:
+            self.trace_logger.emit(
+                run_id=run_id,
+                task_id=task_id,
+                agent_role=agent_role,
+                event_type=EventType.TOOL_RESULT,
+                details={
+                    "tool_name": tool_name,
+                    "replayed": True,
+                    "idempotency_key": effective_key,
+                },
             )
-            if replay is not None:
-                self.trace_logger.emit(
-                    run_id=run_id,
-                    task_id=task_id,
-                    agent_role=agent_role,
-                    event_type=EventType.TOOL_RESULT,
-                    details={
-                        "tool_name": tool_name,
-                        "replayed": True,
-                        "idempotency_key": effective_key,
-                    },
-                )
-                return replay
+            return replay
 
         self._enforce_caps(run_id=run_id, task_id=task_id, policy=policy)
 
@@ -341,37 +345,28 @@ class GuardedToolExecutor:
             },
         )
 
+        self._record_intent(
+            idempotency_key=effective_key,
+            run_id=run_id,
+            task_id=task_id,
+            agent_role=agent_role,
+            tool_name=tool_name,
+            risk_level=policy.risk_level,
+            args_hash=args_hash,
+        )
+
         handler_args = dict(args)
         if policy.inject_idempotency_key:
             handler_args["idempotency_key"] = effective_key
-        raw_output = spec.handler(handler_args)
+        try:
+            raw_output = spec.handler(handler_args)
+        except Exception as exc:
+            self._mark_failed(effective_key, str(exc))
+            raise
+
         usage_raw = raw_output.pop("usage", None)
         usage = ProviderUsage.model_validate(usage_raw) if usage_raw is not None else None
-
-        with self.db.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO tool_executions (
-                    idempotency_key, run_id, task_id, agent_role, tool_name,
-                    risk_level, args_hash, status, result_json, error_message, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'succeeded', ?, NULL, ?)
-                ON CONFLICT(idempotency_key) DO UPDATE SET
-                    status = 'succeeded',
-                    result_json = excluded.result_json,
-                    error_message = NULL;
-                """,
-                (
-                    effective_key,
-                    run_id,
-                    task_id,
-                    agent_role.value,
-                    tool_name,
-                    policy.risk_level.value,
-                    args_hash,
-                    json.dumps(raw_output, sort_keys=True),
-                    utc_now().isoformat(),
-                ),
-            )
+        self._mark_completed(effective_key, raw_output)
 
         self.trace_logger.emit(
             run_id=run_id,
@@ -394,6 +389,74 @@ class GuardedToolExecutor:
             usage=usage,
         )
 
+    def _record_intent(
+        self,
+        *,
+        idempotency_key: IdempotencyKey,
+        run_id: RunId,
+        task_id: TaskId,
+        agent_role: AgentRole,
+        tool_name: str,
+        risk_level: RiskLevel,
+        args_hash: str,
+    ) -> None:
+        now_iso = utc_now().isoformat()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO tool_executions (
+                    idempotency_key, run_id, task_id, agent_role, tool_name,
+                    risk_level, args_hash, status, result_json, error_message,
+                    created_at, started_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'intent', NULL, NULL, ?, ?, NULL)
+                ON CONFLICT(idempotency_key) DO UPDATE SET
+                    status = 'intent',
+                    error_message = NULL,
+                    started_at = excluded.started_at,
+                    completed_at = NULL;
+                """,
+                (
+                    idempotency_key,
+                    run_id,
+                    task_id,
+                    agent_role.value,
+                    tool_name,
+                    risk_level.value,
+                    args_hash,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+
+    def _mark_completed(self, idempotency_key: IdempotencyKey, raw_output: dict[str, Any]) -> None:
+        now_iso = utc_now().isoformat()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE tool_executions
+                SET status = 'completed',
+                    result_json = ?,
+                    error_message = NULL,
+                    completed_at = ?
+                WHERE idempotency_key = ?;
+                """,
+                (json.dumps(raw_output, sort_keys=True), now_iso, idempotency_key),
+            )
+
+    def _mark_failed(self, idempotency_key: IdempotencyKey, error_message: str) -> None:
+        now_iso = utc_now().isoformat()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE tool_executions
+                SET status = 'failed',
+                    error_message = ?,
+                    completed_at = ?
+                WHERE idempotency_key = ?;
+                """,
+                (error_message, now_iso, idempotency_key),
+            )
+
     def _check_idempotency_replay(
         self,
         *,
@@ -410,12 +473,19 @@ class GuardedToolExecutor:
                 """,
                 (idempotency_key,),
             ).fetchone()
-        if row is None or row["status"] != "succeeded":
+        if row is None:
             return None
         if row["tool_name"] != tool_name or row["args_hash"] != args_hash:
             raise GuardrailError(
                 f"Idempotency key {idempotency_key!r} conflicts with existing execution payload"
             )
+        if row["status"] == "intent":
+            raise IdempotencyOutcomeUnknownError(
+                f"Idempotency key {idempotency_key!r} has status='intent' without completion "
+                "(unknown outcome; refusing to re-execute)"
+            )
+        if row["status"] not in ("completed", "succeeded"):
+            return None
         cached_output = json.loads(row["result_json"])
         for value in cached_output.values():
             if isinstance(value, dict) and value.get("status") == "sent":
@@ -434,7 +504,8 @@ class GuardedToolExecutor:
                 conn.execute(
                     """
                     SELECT COUNT(*) FROM tool_executions
-                    WHERE run_id = ? AND task_id = ? AND tool_name = ? AND status = 'succeeded';
+                    WHERE run_id = ? AND task_id = ? AND tool_name = ?
+                      AND status IN ('completed', 'succeeded');
                     """,
                     (run_id, task_id, policy.tool_name),
                 ).fetchone()[0]
@@ -443,7 +514,8 @@ class GuardedToolExecutor:
                 conn.execute(
                     """
                     SELECT COUNT(*) FROM tool_executions
-                    WHERE run_id = ? AND tool_name = ? AND status = 'succeeded';
+                    WHERE run_id = ? AND tool_name = ?
+                      AND status IN ('completed', 'succeeded');
                     """,
                     (run_id, policy.tool_name),
                 ).fetchone()[0]
@@ -452,7 +524,7 @@ class GuardedToolExecutor:
                 conn.execute(
                     """
                     SELECT COUNT(*) FROM tool_executions
-                    WHERE run_id = ? AND status = 'succeeded';
+                    WHERE run_id = ? AND status IN ('completed', 'succeeded');
                     """,
                     (run_id,),
                 ).fetchone()[0]

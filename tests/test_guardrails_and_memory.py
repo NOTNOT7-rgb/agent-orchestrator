@@ -48,6 +48,7 @@ from agent_orchestrator.types import (
     IdempotencyKey,
     LeadId,
     QualifiedLead,
+    RiskLevel,
     RunId,
     RunState,
     RunStatus,
@@ -649,3 +650,200 @@ def test_v1_to_v2_migration_preserves_data(tmp_path: Path) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name='long_term_memories_fts';"
         ).fetchone()
     assert fts_row is not None
+
+
+def test_default_idempotency_key_is_deterministic(tmp_path: Path) -> None:
+    db, traces, _, _, _, state = _setup_runtime(tmp_path)
+    calls: list[dict[str, object]] = []
+
+    from agent_orchestrator.tools import ToolRegistry
+
+    reg = ToolRegistry()
+    reg.register(
+        ToolPolicy(
+            tool_name="det_op",
+            allowed_roles=frozenset({AgentRole.RESEARCH}),
+            risk_level=RiskLevel.WRITE_INTERNAL,
+            requires_approval=False,
+        ),
+        lambda args: calls.append(args) or {"ok": True, "n": len(calls)},
+    )
+    executor = GuardedToolExecutor(db, reg, traces)
+    r1 = executor.execute(
+        run_id=state.run_id,
+        task_id=TaskId("res_1"),
+        agent_role=AgentRole.RESEARCH,
+        tool_name="det_op",
+        args={"x": 1, "y": 2},
+        idempotency_key=None,
+    )
+    r2 = executor.execute(
+        run_id=state.run_id,
+        task_id=TaskId("res_1"),
+        agent_role=AgentRole.RESEARCH,
+        tool_name="det_op",
+        args={"y": 2, "x": 1},
+        idempotency_key=None,
+    )
+    assert r1.idempotency_key == r2.idempotency_key
+    assert r1.replayed is False
+    assert r2.replayed is True
+    assert len(calls) == 1
+
+
+def test_intent_row_prevents_double_execute_on_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, traces, _, _, _, state = _setup_runtime(tmp_path)
+    calls: list[dict[str, object]] = []
+
+    from agent_orchestrator.tools import IdempotencyOutcomeUnknownError, ToolRegistry
+
+    reg = ToolRegistry()
+    reg.register(
+        ToolPolicy(
+            tool_name="crash_op",
+            allowed_roles=frozenset({AgentRole.RESEARCH}),
+            risk_level=RiskLevel.IRREVERSIBLE_EXTERNAL,
+            requires_approval=False,
+        ),
+        lambda args: calls.append(args) or {"sent": True},
+    )
+    executor = GuardedToolExecutor(db, reg, traces)
+
+    # Simulate process crash right after handler runs, before completion write commits
+    orig_complete = executor._mark_completed
+
+    def _crash_on_complete(*args: object, **kwargs: object) -> None:
+        raise SystemExit("simulated crash after side effect")
+
+    monkeypatch.setattr(executor, "_mark_completed", _crash_on_complete)
+    with pytest.raises(SystemExit):
+        executor.execute(
+            run_id=state.run_id,
+            task_id=TaskId("res_1"),
+            agent_role=AgentRole.RESEARCH,
+            tool_name="crash_op",
+            args={"target": "aetherscale.io"},
+            idempotency_key=IdempotencyKey("crash_key_1"),
+        )
+    assert len(calls) == 1
+
+    monkeypatch.setattr(executor, "_mark_completed", orig_complete)
+    with pytest.raises(IdempotencyOutcomeUnknownError):
+        executor.execute(
+            run_id=state.run_id,
+            task_id=TaskId("res_1"),
+            agent_role=AgentRole.RESEARCH,
+            tool_name="crash_op",
+            args={"target": "aetherscale.io"},
+            idempotency_key=IdempotencyKey("crash_key_1"),
+        )
+    assert len(calls) == 1
+
+
+def test_failed_handler_marks_row_failed_and_allows_retry(tmp_path: Path) -> None:
+    db, traces, _, _, _, state = _setup_runtime(tmp_path)
+    attempts = 0
+
+    from agent_orchestrator.tools import ToolRegistry
+
+    def _flaky(args: dict[str, object]) -> dict[str, object]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient handler boom")
+        return {"ok": True}
+
+    reg = ToolRegistry()
+    reg.register(
+        ToolPolicy(
+            tool_name="flaky_op",
+            allowed_roles=frozenset({AgentRole.RESEARCH}),
+            risk_level=RiskLevel.WRITE_INTERNAL,
+            requires_approval=False,
+        ),
+        _flaky,
+    )
+    executor = GuardedToolExecutor(db, reg, traces)
+    ikey = IdempotencyKey("retry_key_1")
+
+    with pytest.raises(RuntimeError, match="transient handler boom"):
+        executor.execute(
+            run_id=state.run_id,
+            task_id=TaskId("res_1"),
+            agent_role=AgentRole.RESEARCH,
+            tool_name="flaky_op",
+            args={"k": 1},
+            idempotency_key=ikey,
+        )
+
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT status, error_message FROM tool_executions WHERE idempotency_key = ?;",
+            (ikey,),
+        ).fetchone()
+    assert row is not None
+    assert row["status"] == "failed"
+    assert "transient handler boom" in row["error_message"]
+
+    res = executor.execute(
+        run_id=state.run_id,
+        task_id=TaskId("res_1"),
+        agent_role=AgentRole.RESEARCH,
+        tool_name="flaky_op",
+        args={"k": 1},
+        idempotency_key=ikey,
+    )
+    assert res.replayed is False
+    assert res.output == {"ok": True}
+    assert attempts == 2
+
+
+def test_v2_to_v3_migration_preserves_existing_rows(tmp_path: Path) -> None:
+    import sqlite3
+
+    from agent_orchestrator.db import _MIGRATION_V1_STATEMENTS, _MIGRATION_V2_STATEMENTS
+
+    db_path = tmp_path / "v2_migrate.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE schema_migrations "
+        "(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);"
+    )
+    for stmt in (*_MIGRATION_V1_STATEMENTS, *_MIGRATION_V2_STATEMENTS):
+        conn.execute(stmt)
+    conn.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at) "
+        "VALUES (1, 'initial_schema', '2026-01-01T00:00:00Z');"
+    )
+    conn.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at) "
+        "VALUES (2, 'fts5_long_term_memories', '2026-01-01T00:00:00Z');"
+    )
+    conn.execute(
+        "INSERT INTO runs (run_id, goal, status, max_steps_per_run, steps_taken, "
+        "kill_switch_halted, error_message, created_at, updated_at, completed_at) "
+        "VALUES ('run_v2', 'g', 'completed', 200, 1, 0, NULL, "
+        "'2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');"
+    )
+    conn.execute(
+        "INSERT INTO tool_executions (idempotency_key, run_id, task_id, agent_role, tool_name, "
+        "risk_level, args_hash, status, result_json, error_message, created_at) "
+        "VALUES ('k_v2', 'run_v2', 't1', 'research', 'search_companies', 'read', 'abc', "
+        "'succeeded', '{\"ok\": true}', NULL, '2026-01-01T00:00:00Z');"
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(db_path)
+    with db.connect() as check_conn:
+        row = check_conn.execute(
+            "SELECT status, started_at, completed_at FROM tool_executions "
+            "WHERE idempotency_key = 'k_v2';"
+        ).fetchone()
+    assert row is not None
+    assert row["status"] == "completed"
+    assert row["started_at"] == "2026-01-01T00:00:00Z"
+    assert row["completed_at"] == "2026-01-01T00:00:00Z"

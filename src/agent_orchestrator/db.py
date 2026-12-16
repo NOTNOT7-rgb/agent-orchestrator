@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _MIGRATION_V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -214,6 +214,18 @@ _MIGRATION_V2_STATEMENTS: tuple[str, ...] = (
     "INSERT INTO long_term_memories_fts(long_term_memories_fts) VALUES ('rebuild')",
 )
 
+_MIGRATION_V3_STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE tool_executions ADD COLUMN started_at TEXT;",
+    "ALTER TABLE tool_executions ADD COLUMN completed_at TEXT;",
+    """
+    UPDATE tool_executions
+    SET status = 'completed',
+        started_at = COALESCE(started_at, created_at),
+        completed_at = COALESCE(completed_at, created_at)
+    WHERE status = 'succeeded';
+    """,
+)
+
 
 class Database:
     """SQLite database helper enforcing WAL mode, foreign keys, and schema migrations."""
@@ -284,4 +296,11 @@ class Database:
                 conn.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",
                     (2, "fts5_long_term_memories", datetime.now(UTC).isoformat()),
+                )
+            if current_version < 3:
+                for statement in _MIGRATION_V3_STATEMENTS:
+                    conn.execute(statement)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",
+                    (3, "two_phase_tool_executions", datetime.now(UTC).isoformat()),
                 )
