@@ -789,14 +789,18 @@ class Supervisor:
                 metadata={"run_id": completed_state.run_id, "industry": lead.industry},
             )
 
-        insight_id = self.long_term.add_memory(
-            insight,
-            namespace="industry_insight",
-            metadata={
-                "run_id": completed_state.run_id,
-                "industries": industries,
-                "lead_count": len(enriched_leads),
-            },
+        insight_id = (
+            self.long_term.add_memory(
+                insight,
+                namespace="industry_insight",
+                metadata={
+                    "run_id": completed_state.run_id,
+                    "industries": industries,
+                    "lead_count": len(enriched_leads),
+                },
+            )
+            if insight.strip()
+            else False
         )
 
         run_metrics = self.metrics.summarize(completed_state.run_id)

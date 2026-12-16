@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _MIGRATION_V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -185,6 +185,35 @@ _MIGRATION_V1_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+_MIGRATION_V2_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS long_term_memories_fts USING fts5(
+        content,
+        content='long_term_memories',
+        content_rowid='rowid'
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS ltm_ai AFTER INSERT ON long_term_memories BEGIN
+        INSERT INTO long_term_memories_fts(rowid, content) VALUES (new.rowid, new.content);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS ltm_ad AFTER DELETE ON long_term_memories BEGIN
+        INSERT INTO long_term_memories_fts(long_term_memories_fts, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS ltm_au AFTER UPDATE ON long_term_memories BEGIN
+        INSERT INTO long_term_memories_fts(long_term_memories_fts, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+        INSERT INTO long_term_memories_fts(rowid, content) VALUES (new.rowid, new.content);
+    END
+    """,
+    "INSERT INTO long_term_memories_fts(long_term_memories_fts) VALUES ('rebuild')",
+)
+
 
 class Database:
     """SQLite database helper enforcing WAL mode, foreign keys, and schema migrations."""
@@ -240,7 +269,7 @@ class Database:
                     conn.execute(statement)
                 conn.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",
-                    (SCHEMA_VERSION, "initial_schema", datetime.now(UTC).isoformat()),
+                    (1, "initial_schema", datetime.now(UTC).isoformat()),
                 )
                 conn.execute(
                     """
@@ -248,4 +277,11 @@ class Database:
                     VALUES ('kill_switch', '{"enabled": false, "reason": ""}', ?);
                     """,
                     (datetime.now(UTC).isoformat(),),
+                )
+            if current_version < 2:
+                for statement in _MIGRATION_V2_STATEMENTS:
+                    conn.execute(statement)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",
+                    (2, "fts5_long_term_memories", datetime.now(UTC).isoformat()),
                 )

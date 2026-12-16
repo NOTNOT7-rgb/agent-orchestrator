@@ -571,3 +571,81 @@ def test_step_cap_aborts_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     loaded = sup.short_term.load_checkpoint(state.run_id)
     assert loaded is not None
     assert loaded.status == RunStatus.ABORTED
+
+
+def test_fts5_returns_relevant_not_sourdough(tmp_path: Path) -> None:
+    db = Database(tmp_path / "fts.db")
+    ltm = LongTermMemory(db)
+    ltm.add_memory("Sourdough bread fermentation temperature and hydration ratio", namespace="test")
+    ltm.add_memory("Cloud containerization and DevOps fleet orchestration", namespace="test")
+
+    hits = ltm.search("cloud containerization DevOps fleet", top_k=2, namespace="test")
+    assert len(hits) >= 1
+    assert "Cloud containerization" in hits[0].content
+    assert all("Sourdough" not in h.content for h in hits[:2])
+
+
+def test_fts5_search_empty_returns_empty_list(tmp_path: Path) -> None:
+    db = Database(tmp_path / "fts_empty.db")
+    ltm = LongTermMemory(db)
+    ltm.add_memory("Kubernetes cluster autoscaling", namespace="test")
+
+    hits = ltm.search("zzzz-no-match", top_k=5, namespace="test")
+    assert hits == []
+
+
+def test_add_memory_rejects_empty_and_duplicate(tmp_path: Path) -> None:
+    db = Database(tmp_path / "fts_dup.db")
+    ltm = LongTermMemory(db)
+
+    assert ltm.add_memory("", namespace="test") is False
+    assert ltm.add_memory("   \n\t ", namespace="test") is False
+
+    first = ltm.add_memory("Unique insight", namespace="test", metadata={"run_id": "run_1"})
+    second = ltm.add_memory("Unique insight", namespace="test", metadata={"run_id": "run_1"})
+    other_run = ltm.add_memory("Unique insight", namespace="test", metadata={"run_id": "run_2"})
+    assert first is not False
+    assert second is False
+    assert other_run is not False
+
+
+def test_v1_to_v2_migration_preserves_data(tmp_path: Path) -> None:
+    import sqlite3
+
+    from agent_orchestrator.db import _MIGRATION_V1_STATEMENTS
+
+    db_path = tmp_path / "v1_migrate.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE schema_migrations "
+        "(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);"
+    )
+    for stmt in _MIGRATION_V1_STATEMENTS:
+        conn.execute(stmt)
+    conn.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at) "
+        "VALUES (1, 'initial_schema', '2026-01-01T00:00:00Z');"
+    )
+    conn.execute(
+        """
+        INSERT INTO long_term_memories (
+            memory_id, namespace, domain, content, metadata_json, embedding, dim, created_at
+        ) VALUES (
+            'mem_v1', 'industry_insight', NULL, 'Kubernetes multi-region failover',
+            '{}', X'', 0, '2026-01-01T00:00:00Z'
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(db_path)
+    ltm = LongTermMemory(db)
+    hits = ltm.search("Kubernetes failover", namespace="industry_insight", top_k=5)
+    assert len(hits) == 1
+    assert hits[0].memory_id == "mem_v1"
+    with db.connect() as check_conn:
+        fts_row = check_conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='long_term_memories_fts';"
+        ).fetchone()
+    assert fts_row is not None

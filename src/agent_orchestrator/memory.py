@@ -7,7 +7,7 @@ import re
 import struct
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -49,6 +49,7 @@ def _extract_features(tokens: list[str]) -> list[tuple[str, float]]:
     return features
 
 
+# Deprecated: retained for backwards compatibility; LongTermMemory now uses SQLite FTS5 BM25.
 def embed_text(text: str, dim: int = EMBEDDING_DIM) -> list[float]:
     """Produce a deterministic L2-normalized signed hash projection embedding."""
     if dim <= 0:
@@ -391,15 +392,35 @@ class LongTermMemory:
         domain: DomainName | str | None = None,
         metadata: dict[str, Any] | None = None,
         memory_id: MemoryId | None = None,
-    ) -> MemoryId:
-        """Embed and store a semantic memory entry in SQLite."""
-        mid = memory_id or new_memory_id()
-        normalized_domain = normalize_domain(domain) if domain is not None else None
-        vector = embed_text(content, dim=self.dim)
-        blob = pack_embedding(vector)
-        created_at = utc_now().isoformat()
+    ) -> MemoryId | Literal[False]:
+        """Store a memory entry in SQLite (indexed via FTS5 triggers).
+
+        Rejects empty/whitespace-only content and skips exact duplicates within
+        the same run (or namespace when no run_id is provided), returning False.
+        """
+        if not content or not content.strip():
+            return False
+
+        meta_dict = metadata or {}
+        run_id_val = str(meta_dict["run_id"]) if "run_id" in meta_dict else ""
 
         with self.db.transaction() as conn:
+            dup = conn.execute(
+                """
+                SELECT 1 FROM long_term_memories
+                WHERE content = ?
+                  AND namespace = ?
+                  AND COALESCE(json_extract(metadata_json, '$.run_id'), '') = ?
+                LIMIT 1;
+                """,
+                (content, namespace, run_id_val),
+            ).fetchone()
+            if dup is not None:
+                return False
+
+            mid = memory_id or new_memory_id()
+            normalized_domain = normalize_domain(domain) if domain is not None else None
+            created_at = utc_now().isoformat()
             conn.execute(
                 """
                 INSERT INTO long_term_memories (
@@ -418,9 +439,9 @@ class LongTermMemory:
                     namespace,
                     normalized_domain,
                     content,
-                    json.dumps(metadata or {}, sort_keys=True),
-                    blob,
-                    self.dim,
+                    json.dumps(meta_dict, sort_keys=True),
+                    b"",
+                    0,
                     created_at,
                 ),
             )
@@ -435,24 +456,34 @@ class LongTermMemory:
         domain: DomainName | str | None = None,
         exclude_domains: set[str] | None = None,
     ) -> list[SemanticMemoryHit]:
-        """Search semantic memories with exact cosine similarity and metadata filtering."""
-        query_vec = embed_text(query, dim=self.dim)
-        clauses: list[str] = ["dim = ?"]
-        params: list[Any] = [self.dim]
+        """Search memories using SQLite FTS5 BM25 ranking and metadata filtering."""
+        tokens = _tokenize(query)
+        if not tokens:
+            return []
+
+        fts_query = " OR ".join(f'"{tok}"' for tok in tokens)
+        clauses: list[str] = ["long_term_memories_fts MATCH ?"]
+        params: list[Any] = [fts_query]
         if namespace is not None:
-            clauses.append("namespace = ?")
+            clauses.append("ltm.namespace = ?")
             params.append(namespace)
         if domain is not None:
-            clauses.append("domain = ?")
+            clauses.append("ltm.domain = ?")
             params.append(normalize_domain(domain))
 
         sql = (
-            "SELECT memory_id, namespace, domain, content, metadata_json, "
-            "embedding, dim, created_at "
-            f"FROM long_term_memories WHERE {' AND '.join(clauses)};"
+            "SELECT ltm.memory_id, ltm.namespace, ltm.domain, ltm.content, "
+            "ltm.metadata_json, ltm.created_at, bm25(long_term_memories_fts) AS bm25_score "
+            "FROM long_term_memories_fts "
+            "JOIN long_term_memories ltm ON ltm.rowid = long_term_memories_fts.rowid "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY bm25_score ASC, ltm.memory_id ASC;"
         )
         with self.db.connect() as conn:
             rows = conn.execute(sql, params).fetchall()
+
+        if not rows:
+            return []
 
         excluded = {normalize_domain(d) for d in (exclude_domains or set())}
         hits: list[SemanticMemoryHit] = []
@@ -460,8 +491,6 @@ class LongTermMemory:
             row_domain = DomainName(row["domain"]) if row["domain"] else None
             if row_domain and row_domain in excluded:
                 continue
-            vec = unpack_embedding(row["embedding"], dim=int(row["dim"]))
-            score = round(cosine_similarity(query_vec, vec), 6)
             hits.append(
                 SemanticMemoryHit(
                     memory_id=MemoryId(row["memory_id"]),
@@ -469,12 +498,13 @@ class LongTermMemory:
                     domain=row_domain,
                     content=row["content"],
                     metadata=json.loads(row["metadata_json"]),
-                    score=score,
+                    score=round(-float(row["bm25_score"]), 6),
                     created_at=row["created_at"],
                 )
             )
-        hits.sort(key=lambda hit: (-hit.score, hit.memory_id))
-        return hits[:top_k]
+            if len(hits) >= top_k:
+                break
+        return hits
 
     def upsert_lead(
         self,
