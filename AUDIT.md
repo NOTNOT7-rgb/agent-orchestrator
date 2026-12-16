@@ -22,7 +22,7 @@ The README presents `agent-orchestrator` as a guardrailed multi-agent supervisor
 | "18 of 18 tasks, 100% success, 526.157 ms avg latency" (`README.md:24-32`) | **UNVERIFIABLE** | No benchmark script in repo; `uv run pytest -v` -> `22 passed in 53.16s` (mocked); `observability.py:170-186` | Numbers came from 3 manual local CLI runs against `DeterministicOfflineProvider`; no committed harness, no real LLM, no external oracle. |
 | "Episodic + Tier 3 SQLite vector memory" (`README.md:9, 81`) | **PARTIAL** | `db.py:9,187-214,279-285`, `memory.py:386-498` | **FIXED in `45355c2`:** `LongTermMemory.search()` now uses SQLite FTS5 BM25 (`long_term_memories_fts`) instead of `blake2b` cosine scan, with empty/duplicate guards in `add_memory()`. |
 | "Mandatory HITL gate with SHA-256 digest" (`README.md:14, 38-45`) | **REAL** | `supervisor.py:317-336`, `hitl.py:60-82,234-256`, `tools.py:476-538`; `verify_phase2.py` `test_hitl_mutation` | Recomputes SHA-256 on current drafts at execution time; mutating 1 draft after `approve` blocked execution and opened a new gate. |
-| "Resumed runs never double-send" / idempotency (`README.md:45, 71`) | **PARTIAL** | `agents.py:308`, `tools.py:294-319,351-429`, `providers.py:806`; `verify_phase2.py` `test_idempotency` | `GuardedToolExecutor` dedupes via SQLite `tool_executions` when `idempotency_key` is passed; opt-in only, and not crash-safe across external API + DB commit. |
+| "Resumed runs never double-send" / idempotency (`README.md:45, 71`) | **PARTIAL** | `db.py:9,216-226,300-306`, `tools.py:51-53,300-467` | **FIXED in `1c9f3ab`:** `GuardedToolExecutor` derives deterministic default keys (`run_id:task_id:tool_name:args_hash[:16]`) and writes `intent` -> `completed`/`failed` phases; `intent`-with-no-completion raises `IdempotencyOutcomeUnknownError` (retryable/HITL, never silently re-runs). |
 | "Optional live adapters" (`README.md:85, 118`) | **PARTIAL** | `providers.py:815-896` (`EnvAdapterProvider.compose_email_draft`) | Only `EmailDraft.body` calls the LLM. **FIXED in `1fde1c1`:** `GEMINI_API_KEY` moved from `?key=` URL query param to `x-goog-api-key` header. |
 | "Kill-switch dominance" (`docs/design.md:108`) | **REAL** | `tools.py:68-94,263`, `supervisor.py:100,300` | DB-backed (`system_controls`) and checked at run start, every loop iteration, and every tool call. |
 
@@ -36,7 +36,8 @@ The README presents `agent-orchestrator` as a guardrailed multi-agent supervisor
    - **Minimal fix:** Check `if current.steps_taken >= current.max_steps_per_run:` at the top of `_execute_loop()` (`supervisor.py:300`) and fail/abort the run.
    - **Effort:** S
 
-2. **[P0] Non-atomic external side effect vs. local idempotency commit**
+2. **[P0] Non-atomic external side effect vs. local idempotency commit — FIXED (`1c9f3ab`)**
+   - **Status:** **FIXED** in commit `1c9f3ab` (`sprint/2-two-phase-idempotency`): bumped `SCHEMA_VERSION = 3` adding `started_at`/`completed_at` and migrating `'succeeded'` rows to `'completed'` (`db.py:9,216-226,300-306`); `GuardedToolExecutor.execute()` (`tools.py:300-467`) now derives a deterministic default key (`{run_id}:{task_id}:{tool_name}:{args_hash[:16]}`) when omitted, writes `status='intent'` before calling the handler, updates to `'completed'` on success or `'failed'` on handler exception, and raises `IdempotencyOutcomeUnknownError` (retryable/HITL) if an `'intent'` row exists with no completion—refusing to silently re-run an unknown-outcome side effect. Verified via 4 new tests (`35 passed in 40.86s`).
    - **Failure scenario:** In `GuardedToolExecutor.execute()` (`tools.py:347-374`), `spec.handler(handler_args)` executes the external send *before* `INSERT INTO tool_executions` commits. If the process crashes, is killed, or SQLite hits `OperationalError` after a real email API returns 200 OK, `tool_executions` has no record; on `resume`, `send_email` fires again.
    - **Blast radius:** Duplicate external emails sent to customers despite HITL approval and `idempotency_key` generation.
    - **Minimal fix:** Insert a `'pending'` row into `tool_executions` in a transaction *before* calling `spec.handler` (`tools.py:347`), block automatic replay on `'pending'` (requiring manual reconciliation or provider-side idempotency), and update to `'succeeded'` after.
@@ -75,7 +76,8 @@ The README presents `agent-orchestrator` as a guardrailed multi-agent supervisor
    - **Minimal fix:** Delete "concurrent/swarm" implications from docs, or add a per-run lease lock and async/thread-pool execution for independent batches (`research_batch_1`/`2`, `enrich_batch_1`/`2`).
    - **Effort:** L (delete claim: S)
 
-8. **[P2] Opt-in idempotency and missing per-tool execution timeouts**
+8. **[P2] Opt-in idempotency and missing per-tool execution timeouts — PARTIALLY FIXED (`1c9f3ab`)**
+   - **Status:** Opt-in idempotency **FIXED** in commit `1c9f3ab` (`tools.py:300-306`): omitted `idempotency_key` now derives `{run_id}:{task_id}:{tool_name}:{args_hash[:16]}`. Missing per-tool execution timeout remains open.
    - **Failure scenario:** `GuardedToolExecutor.execute()` (`tools.py:294-296`) generates a fresh `uuid4` key whenever `idempotency_key=None`, so only `DispatchAgent` (`agents.py:308`) gets replay protection. Local tool handlers (`tools.py:347`) also run with no timeout.
    - **Blast radius:** Any new side-effecting tool whose caller forgets `idempotency_key` will double-execute on retry; a hung local tool blocks the single-threaded supervisor indefinitely.
    - **Minimal fix:** Require deterministic `idempotency_key` on all `WRITE_INTERNAL`/`IRREVERSIBLE_EXTERNAL` tools (`tools.py:294`) and wrap tool handlers with a configurable timeout.
