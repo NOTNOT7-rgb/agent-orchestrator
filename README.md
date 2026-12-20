@@ -1,12 +1,24 @@
 # agent-orchestrator
 
-A Python orchestrator for multi-step agent workflows with an execution-time-verified human approval gate.
+Run an AI outreach workflow on your own leads while keeping a mandatory human approval gate before any email is ever sent.
 
-## Quickstart
+## Quickstart (3 steps)
+
+1. Install dependencies once:
+   ```bash
+   git clone https://github.com/NOTNOT7-rgb/agent-orchestrator.git
+   cd agent-orchestrator
+   uv sync
+   ```
+2. Launch the local web app (opens automatically at `http://127.0.0.1:8000`):
+   ```bash
+   uv run agent-orchestrator start
+   ```
+3. Upload a `.csv` or `.xlsx` lead sheet (or click **Use demo leads**), describe your offer, review/edit and approve drafts, and run a safe dry run or live send.
+
+## CLI Demo (developer mode)
 
 ```bash
-git clone https://github.com/NOTNOT7-rgb/agent-orchestrator.git
-cd agent-orchestrator
 uv run agent-orchestrator demo --auto-approve
 ```
 

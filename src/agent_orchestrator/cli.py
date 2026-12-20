@@ -5,7 +5,9 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
+import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -204,6 +206,29 @@ def _build_parser() -> argparse.ArgumentParser:
         "--auto-approve",
         action="store_true",
         help="Automatically approve the HITL gate and complete the run.",
+    )
+
+    p_start = sub.add_parser(
+        "start",
+        aliases=["web"],
+        parents=[common],
+        help="Start the local Agent Orchestrator web interface.",
+    )
+    p_start.add_argument(
+        "--host",
+        default=os.environ.get("HOST", "127.0.0.1"),
+        help="Bind host (defaults to HOST env or 127.0.0.1).",
+    )
+    p_start.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("PORT", "8000")),
+        help="Bind port (defaults to PORT env or 8000).",
+    )
+    p_start.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not open the web browser automatically.",
     )
 
     return parser
@@ -522,6 +547,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 as_json=as_json,
             )
 
+        if args.command in {"start", "web"}:
+            return _run_web(
+                db_path=db_path,
+                traces_dir=traces_dir,
+                host=str(args.host),
+                port=int(args.port),
+                open_browser=not bool(args.no_browser),
+            )
+
         parser.error(f"Unknown command: {args.command}")
         return 2
     except Exception as exc:
@@ -617,3 +651,27 @@ def _run_demo(
     finally:
         if prev_provider is not None:
             os.environ["ORCHESTRATOR_PROVIDER"] = prev_provider
+
+
+def _run_web(
+    *,
+    db_path: Path,
+    traces_dir: Path,
+    host: str,
+    port: int,
+    open_browser: bool,
+) -> int:
+    import uvicorn
+
+    from agent_orchestrator.web.app import create_app
+
+    app = create_app(db_path, traces_dir)
+    display_host = "127.0.0.1" if host == "0.0.0.0" else host
+    url = f"http://{display_host}:{port}"
+    print(f"Agent Orchestrator is running at {url} — press Ctrl+C to stop.", flush=True)
+    if open_browser:
+        timer = threading.Timer(0.6, lambda: webbrowser.open(url))
+        timer.daemon = True
+        timer.start()
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+    return 0

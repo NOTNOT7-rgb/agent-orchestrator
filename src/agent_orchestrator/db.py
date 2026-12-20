@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _MIGRATION_V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -226,6 +226,49 @@ _MIGRATION_V3_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+_MIGRATION_V4_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS campaigns (
+        campaign_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        sender_name TEXT NOT NULL DEFAULT '',
+        sender_company TEXT NOT NULL DEFAULT '',
+        offer TEXT NOT NULL DEFAULT '',
+        tone TEXT NOT NULL DEFAULT '',
+        run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL,
+        selected_draft_ids_json TEXT NOT NULL DEFAULT '[]',
+        skipped_count INTEGER NOT NULL DEFAULT 0,
+        approval_invalidated INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS campaign_leads (
+        lead_row_id TEXT PRIMARY KEY,
+        campaign_id TEXT NOT NULL REFERENCES campaigns(campaign_id) ON DELETE CASCADE,
+        row_index INTEGER NOT NULL,
+        company_name TEXT NOT NULL,
+        website TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        contact_name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        is_demo INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_campaign_leads_cid ON campaign_leads(campaign_id, row_index)",
+)
+
 
 class Database:
     """SQLite database helper enforcing WAL mode, foreign keys, and schema migrations."""
@@ -303,4 +346,11 @@ class Database:
                 conn.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",
                     (3, "two_phase_tool_executions", datetime.now(UTC).isoformat()),
+                )
+            if current_version < 4:
+                for statement in _MIGRATION_V4_STATEMENTS:
+                    conn.execute(statement)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",
+                    (4, "web_campaigns_and_settings", datetime.now(UTC).isoformat()),
                 )

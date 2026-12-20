@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Orchestrator</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">Agent Orchestrator</a>
+      <div class="nav-links">
+        <span class="pill">{{ ai_label }}</span>
+        <span class="pill {% if is_dry_run %}pill-safe{% else %}pill-live{% endif %}">{{ send_label }}</span>
+        <form method="post" action="/campaigns/new" style="display:inline;">
+          <button class="btn" type="submit">New Campaign</button>
+        </form>
+        <a class="btn {% if active_page == 'settings' %}btn-primary{% endif %}" href="/settings">Settings</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    {% if active_page == 'wizard' and campaign %}
+    <nav class="stepper" aria-label="Campaign steps">
+      <a class="step-item {% if active_step == 1 %}active{% endif %}" href="/campaigns/{{ campaign.campaign_id }}/step/1">1. Leads</a>
+      <a class="step-item {% if active_step == 2 %}active{% endif %}" href="/campaigns/{{ campaign.campaign_id }}/step/2">2. Campaign / Offer</a>
+      <a class="step-item {% if active_step == 3 %}active{% endif %}" href="/campaigns/{{ campaign.campaign_id }}/step/3">3. Review &amp; Approve</a>
+      <a class="step-item {% if active_step == 4 %}active{% endif %}" href="/campaigns/{{ campaign.campaign_id }}/step/4">4. Send / Results</a>
+    </nav>
+    {% endif %}
+
+    {% if notice %}
+    <div class="alert alert-success">{{ notice }}</div>
+    {% endif %}
+
+    {% if error %}
+    <div class="alert alert-error">{{ error }}</div>
+    {% endif %}
+
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

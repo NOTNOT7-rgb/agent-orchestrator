@@ -8,6 +8,7 @@ from typing import Any
 
 from agent_orchestrator.agents import AGENT_REGISTRY, AgentContext, ReadOnlyMemoryContext
 from agent_orchestrator.db import Database
+from agent_orchestrator.email_sender import EmailSender
 from agent_orchestrator.hitl import HITLGateManager
 from agent_orchestrator.memory import (
     EpisodicMemory,
@@ -16,7 +17,12 @@ from agent_orchestrator.memory import (
     ShortTermMemory,
 )
 from agent_orchestrator.observability import MetricsAggregator, TraceLogger
-from agent_orchestrator.providers import ProviderError, build_provider
+from agent_orchestrator.providers import (
+    DeterministicOfflineProvider,
+    LeadSource,
+    ProviderError,
+    build_provider,
+)
 from agent_orchestrator.state_machine import compute_run_status, transition_task
 from agent_orchestrator.tools import (
     ApprovalRequiredError,
@@ -30,6 +36,7 @@ from agent_orchestrator.tools import (
 )
 from agent_orchestrator.types import (
     AgentRole,
+    CampaignBrief,
     DomainName,
     EmailDraft,
     EnrichedLead,
@@ -64,6 +71,11 @@ class Supervisor:
         max_steps_per_run: int = 200,
         max_retries: int = 2,
         policy_overrides: dict[str, ToolPolicy] | None = None,
+        provider: DeterministicOfflineProvider | None = None,
+        lead_source: LeadSource | None = None,
+        campaign_brief: CampaignBrief | None = None,
+        email_sender: EmailSender | None = None,
+        exclude_recalled_domains: bool = True,
     ) -> None:
         self.db = db if isinstance(db, Database) else Database(db)
         self.trace_logger = TraceLogger(self.db, traces_dir)
@@ -71,8 +83,22 @@ class Supervisor:
         self.episodic = EpisodicMemory(self.db)
         self.long_term = LongTermMemory(self.db)
         self.metrics = MetricsAggregator(self.db)
-        self.provider = build_provider(fault_specs=fault_specs)
-        self.registry = build_default_registry(self.provider, policy_overrides=policy_overrides)
+        self.exclude_recalled_domains = exclude_recalled_domains
+        self.provider = provider or build_provider(
+            fault_specs=fault_specs,
+            lead_source=lead_source,
+            campaign_brief=campaign_brief,
+            email_sender=email_sender,
+        )
+        lead_count = len(self.provider.lead_source.list_records())
+        call_budget = (
+            max(50, lead_count + 10) if lead_source is not None and lead_count > 20 else None
+        )
+        self.registry = build_default_registry(
+            self.provider,
+            policy_overrides=policy_overrides,
+            min_call_budget=call_budget,
+        )
         self.executor = GuardedToolExecutor(
             self.db,
             self.registry,
@@ -132,9 +158,12 @@ class Supervisor:
             return aborted
 
         prior_episodes = self.episodic.recall_recent(goal, limit=5)
-        episodic_domains = self.episodic.list_contacted_domains()
-        registry_domains = self.long_term.list_contacted_domains()
-        recalled_domains = sorted(set(episodic_domains) | set(registry_domains))
+        if self.exclude_recalled_domains:
+            episodic_domains = self.episodic.list_contacted_domains()
+            registry_domains = self.long_term.list_contacted_domains()
+            recalled_domains = sorted(set(episodic_domains) | set(registry_domains))
+        else:
+            recalled_domains = []
 
         semantic_hits = self.long_term.search(
             goal,
@@ -232,6 +261,17 @@ class Supervisor:
         t_draft = TaskId("draft_emails")
         t_send = TaskId("send_outreach")
 
+        target_a = (
+            max(1, len(self.provider.lead_source.list_records(partition="A")))
+            if not self.exclude_recalled_domains
+            else 10
+        )
+        target_b = (
+            max(1, len(self.provider.lead_source.list_records(partition="B")))
+            if not self.exclude_recalled_domains
+            else 10
+        )
+
         tasks = {
             t_res1: TaskNode(
                 task_id=t_res1,
@@ -241,7 +281,7 @@ class Supervisor:
                 input_payload={
                     "query": f"{goal} cloud infrastructure devtools",
                     "partition": "A",
-                    "target_count": 10,
+                    "target_count": target_a,
                 },
             ),
             t_res2: TaskNode(
@@ -252,7 +292,7 @@ class Supervisor:
                 input_payload={
                     "query": f"{goal} fintech healthtech supply chain",
                     "partition": "B",
-                    "target_count": 10,
+                    "target_count": target_b,
                 },
             ),
             t_enr1: TaskNode(
@@ -377,8 +417,13 @@ class Supervisor:
                 res2.output_payload or {},
                 excluded=set(state.recalled_domains),
             )
-            batch1 = [lead.model_dump(mode="json") for lead in merged_leads[:10]]
-            batch2 = [lead.model_dump(mode="json") for lead in merged_leads[10:20]]
+            if self.exclude_recalled_domains and len(merged_leads) <= 20:
+                batch1 = [lead.model_dump(mode="json") for lead in merged_leads[:10]]
+                batch2 = [lead.model_dump(mode="json") for lead in merged_leads[10:20]]
+            else:
+                mid = (len(merged_leads) + 1) // 2
+                batch1 = [lead.model_dump(mode="json") for lead in merged_leads[:mid]]
+                batch2 = [lead.model_dump(mode="json") for lead in merged_leads[mid:]]
             tasks[enr1.task_id] = enr1.model_copy(update={"input_payload": {"leads": batch1}})
             tasks[enr2.task_id] = enr2.model_copy(update={"input_payload": {"leads": batch2}})
             changed = True

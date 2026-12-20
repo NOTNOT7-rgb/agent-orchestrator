@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h1>Step 3: Review &amp; Approve</h1>
+  <p class="muted">Edit any subject or body below, check the emails you want to send, and approve them. Nothing leaves until you explicitly approve.</p>
+
+  {% if approval_invalidated %}
+  <div class="alert alert-warn">Draft changed — please approve again.</div>
+  {% elif is_approved %}
+  <div class="alert alert-success">These drafts are approved. Continue to Step 4 when you are ready to send.</div>
+  {% elif is_rejected %}
+  <div class="alert alert-warn">Drafts rejected — no emails will be sent. Edit or re-generate drafts to start a new review.</div>
+  {% endif %}
+
+  <form id="review-form" method="post" action="/campaigns/{{ campaign.campaign_id }}/review">
+    <div class="btn-row">
+      <button class="btn" type="button" onclick="toggleAllDrafts(true)">Select All</button>
+      <button class="btn" type="button" onclick="toggleAllDrafts(false)">Clear Selection</button>
+      <button class="btn btn-primary" type="submit" name="action" value="approve_all">Approve All</button>
+      <button class="btn btn-primary" type="submit" name="action" value="approve_selected">Approve Selected</button>
+      <button class="btn" type="submit" name="action" value="regenerate_selected">Re-generate Selected</button>
+      <button class="btn btn-danger" type="submit" name="action" value="reject">Reject</button>
+      {% if is_approved or is_completed %}
+      <a class="btn" href="/campaigns/{{ campaign.campaign_id }}/step/4">Go to Step 4: Send / Results &rarr;</a>
+      {% endif %}
+    </div>
+  </form>
+</div>
+
+{% for draft in drafts %}
+<div class="draft-card">
+  <div class="draft-head">
+    <label style="display:flex; align-items:center; gap:0.5rem; margin:0; cursor:pointer;">
+      <input
+        type="checkbox"
+        form="review-form"
+        name="draft_ids"
+        value="{{ draft.draft_id }}"
+        class="draft-checkbox"
+        {% if draft.draft_id in selected_ids %}checked{% endif %}
+      >
+      <span><strong>{{ draft.company_name }}</strong> &middot; To: {{ draft.recipient_name }} &lt;{{ draft.recipient_email }}&gt;</span>
+    </label>
+    <span class="pill">{{ draft.domain }}</span>
+  </div>
+
+  <form method="post" action="/campaigns/{{ campaign.campaign_id }}/drafts/{{ draft.draft_id }}/edit">
+    <div class="field">
+      <label for="subject_{{ draft.draft_id }}">Subject</label>
+      <input id="subject_{{ draft.draft_id }}" type="text" name="subject" value="{{ draft.subject }}" required>
+    </div>
+    <div class="field">
+      <label for="body_{{ draft.draft_id }}">Body</label>
+      <textarea id="body_{{ draft.draft_id }}" name="body" required>{{ draft.body }}</textarea>
+    </div>
+    <button class="btn" type="submit">Save Draft</button>
+  </form>
+</div>
+{% endfor %}
+
+<script>
+function toggleAllDrafts(checked) {
+  document.querySelectorAll(".draft-checkbox").forEach(function (box) {
+    box.checked = checked;
+  });
+}
+</script>
+{% endblock %}

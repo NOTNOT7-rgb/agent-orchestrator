@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h1>Settings</h1>
+  <p class="muted">Configure optional AI drafting and real email delivery. Everything works with zero configuration using the offline drafter and safe dry-run mode.</p>
+
+  <form id="settings-form" method="post" action="/settings">
+    <h2>AI drafting provider</h2>
+    <div class="grid-2">
+      <div class="field">
+        <label for="ai_provider">Provider</label>
+        <select id="ai_provider" name="ai_provider">
+          <option value="none" {% if settings.ai_provider == 'none' %}selected{% endif %}>None (offline deterministic fallback)</option>
+          <option value="gemini" {% if settings.ai_provider == 'gemini' %}selected{% endif %}>Gemini</option>
+          <option value="openai" {% if settings.ai_provider == 'openai' %}selected{% endif %}>OpenAI</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="ai_model">Model (optional)</label>
+        <input id="ai_model" type="text" name="ai_model" value="{{ settings.ai_model }}" placeholder="Default: gemini-2.5-flash or gpt-4o-mini">
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="ai_api_key">API key {% if settings.has_ai_key %}<span class="pill">Saved: {{ settings.ai_key_masked }}</span>{% endif %}</label>
+      <input id="ai_api_key" type="password" name="ai_api_key" value="" placeholder="{% if settings.has_ai_key %}Leave blank to keep existing key{% else %}Paste your API key{% endif %}">
+      {% if settings.has_ai_key %}
+      <label style="font-weight:400; margin-top:0.35rem;"><input type="checkbox" name="clear_ai_api_key"> Clear saved AI key</label>
+      {% endif %}
+    </div>
+
+    <div class="btn-row" style="margin-bottom: 1.5rem;">
+      <button class="btn" type="button" onclick="testConnection('/settings/test-ai', 'ai-test-result')">Test AI Connection</button>
+      <span id="ai-test-result" class="muted"></span>
+    </div>
+
+    <hr style="border:none; border-top:1px solid var(--border); margin: 1.25rem 0;">
+
+    <h2>Email sending</h2>
+    <div class="field">
+      <label for="email_provider">Sending mode</label>
+      <select id="email_provider" name="email_provider">
+        <option value="dry_run" {% if settings.email_provider == 'dry_run' %}selected{% endif %}>Dry run (default — nothing external sent)</option>
+        <option value="smtp" {% if settings.email_provider == 'smtp' %}selected{% endif %}>SMTP server</option>
+        <option value="resend" {% if settings.email_provider == 'resend' %}selected{% endif %}>Resend API</option>
+      </select>
+    </div>
+
+    <h3>SMTP configuration</h3>
+    <div class="grid-3">
+      <div class="field">
+        <label for="smtp_host">SMTP host</label>
+        <input id="smtp_host" type="text" name="smtp_host" value="{{ settings.smtp_host }}" placeholder="smtp.gmail.com">
+      </div>
+      <div class="field">
+        <label for="smtp_port">SMTP port</label>
+        <input id="smtp_port" type="number" name="smtp_port" value="{{ settings.smtp_port }}">
+      </div>
+      <div class="field">
+        <label for="smtp_from">From address</label>
+        <input id="smtp_from" type="email" name="smtp_from" value="{{ settings.smtp_from }}" placeholder="you@company.com">
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="field">
+        <label for="smtp_user">SMTP username</label>
+        <input id="smtp_user" type="text" name="smtp_user" value="{{ settings.smtp_user }}">
+      </div>
+      <div class="field">
+        <label for="smtp_password">SMTP password {% if settings.has_smtp_password %}<span class="pill">Saved: {{ settings.smtp_password_masked }}</span>{% endif %}</label>
+        <input id="smtp_password" type="password" name="smtp_password" value="" placeholder="{% if settings.has_smtp_password %}Leave blank to keep existing password{% else %}App password{% endif %}">
+        {% if settings.has_smtp_password %}
+        <label style="font-weight:400; margin-top:0.35rem;"><input type="checkbox" name="clear_smtp_password"> Clear saved SMTP password</label>
+        {% endif %}
+      </div>
+    </div>
+    <div class="field">
+      <label style="font-weight:400;"><input type="checkbox" name="smtp_use_tls" {% if settings.smtp_use_tls %}checked{% endif %}> Use STARTTLS encryption (recommended for port 587)</label>
+    </div>
+
+    <h3>Resend configuration</h3>
+    <div class="grid-2">
+      <div class="field">
+        <label for="resend_api_key">Resend API key {% if settings.has_resend_key %}<span class="pill">Saved: {{ settings.resend_key_masked }}</span>{% endif %}</label>
+        <input id="resend_api_key" type="password" name="resend_api_key" value="" placeholder="{% if settings.has_resend_key %}Leave blank to keep existing key{% else %}re_...{% endif %}">
+        {% if settings.has_resend_key %}
+        <label style="font-weight:400; margin-top:0.35rem;"><input type="checkbox" name="clear_resend_api_key"> Clear saved Resend key</label>
+        {% endif %}
+      </div>
+      <div class="field">
+        <label for="resend_from">Resend From address</label>
+        <input id="resend_from" type="email" name="resend_from" value="{{ settings.resend_from }}" placeholder="you@verified-domain.com">
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <button class="btn" type="button" onclick="testConnection('/settings/test-email', 'email-test-result')">Test Email Connection</button>
+      <span id="email-test-result" class="muted"></span>
+    </div>
+
+    <div class="btn-row" style="margin-top: 1.5rem;">
+      <button class="btn btn-primary" type="submit">Save Settings</button>
+      <a class="btn" href="/">Back to Campaign</a>
+    </div>
+  </form>
+</div>
+
+<script>
+async function testConnection(endpoint, targetId) {
+  const target = document.getElementById(targetId);
+  target.textContent = "Testing...";
+  const formData = new FormData(document.getElementById("settings-form"));
+  try {
+    const resp = await fetch(endpoint, { method: "POST", body: formData });
+    const data = await resp.json();
+    target.textContent = (data.ok ? "OK: " : "Error: ") + data.message;
+  } catch (err) {
+    target.textContent = "Error: Request failed.";
+  }
+}
+</script>
+{% endblock %}

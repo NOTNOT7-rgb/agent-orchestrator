@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Literal, NewType
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
@@ -21,6 +23,9 @@ MemoryId = NewType("MemoryId", str)
 EventId = NewType("EventId", str)
 IdempotencyKey = NewType("IdempotencyKey", str)
 DomainName = NewType("DomainName", str)
+CampaignId = NewType("CampaignId", str)
+
+_EMAIL_RE = re.compile(r"^[^@\s<>()\[\],;:\\\"]+@[^@\s<>()\[\],;:\\\"]+\.[a-zA-Z]{2,}$")
 
 
 def _validate_non_empty_id(kind: str) -> Callable[[str], str]:
@@ -53,11 +58,17 @@ IdempotencyKeyField = Annotated[
     IdempotencyKey, AfterValidator(_validate_non_empty_id("IdempotencyKey"))
 ]
 DomainField = Annotated[DomainName, AfterValidator(_validate_domain)]
+CampaignIdField = Annotated[CampaignId, AfterValidator(_validate_non_empty_id("CampaignId"))]
 
 
 def utc_now() -> datetime:
     """Return current UTC timestamp."""
     return datetime.now(UTC)
+
+
+def new_campaign_id() -> CampaignId:
+    """Generate a unique CampaignId."""
+    return CampaignId(f"cmp_{uuid4().hex[:12]}")
 
 
 def new_run_id() -> RunId:
@@ -93,6 +104,30 @@ def new_receipt_id() -> ReceiptId:
 def normalize_domain(raw: str) -> DomainName:
     """Validate and normalize a domain string at a boundary."""
     return DomainName(_validate_domain(raw))
+
+
+def is_valid_email(raw: str) -> bool:
+    """Return True if `raw` is a clean single-line email address."""
+    cleaned = raw.strip()
+    if not cleaned or "\r" in cleaned or "\n" in cleaned:
+        return False
+    return _EMAIL_RE.match(cleaned) is not None
+
+
+def extract_domain(raw: str) -> DomainName:
+    """Extract and normalize a domain from a URL, bare hostname, or email address."""
+    cleaned = raw.strip()
+    if "@" in cleaned and "://" not in cleaned:
+        cleaned = cleaned.rsplit("@", 1)[-1]
+    if "://" in cleaned:
+        parsed = urlparse(cleaned)
+        host = parsed.netloc or parsed.path
+    else:
+        host = cleaned.split("/", 1)[0]
+    host = host.split(":", 1)[0].strip().lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return normalize_domain(host)
 
 
 def _to_json_compatible(value: Any) -> Any:
@@ -232,7 +267,9 @@ class SentReceipt(StrictModel):
     recipient_email: str = Field(min_length=3)
     provider_message_id: str = Field(min_length=1)
     sent_at: datetime = Field(default_factory=utc_now)
-    status: Literal["sent", "replayed"] = "sent"
+    status: Literal["sent", "replayed", "failed"] = "sent"
+    delivery_mode: Literal["dry_run", "smtp", "resend"] = "dry_run"
+    error_message: str | None = None
     idempotency_key: IdempotencyKeyField
 
 
@@ -241,7 +278,7 @@ class HumanGate(StrictModel):
     run_id: RunIdField
     task_id: TaskIdField
     reason: GateReason
-    status: Literal["open", "resolved"] = "open"
+    status: Literal["open", "resolved", "superseded"] = "open"
     summary: str = Field(min_length=1)
     payload_digest: str = Field(min_length=16)
     proposed_action: dict[str, Any] = Field(default_factory=dict)
@@ -250,6 +287,23 @@ class HumanGate(StrictModel):
     last_error: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     resolved_at: datetime | None = None
+
+
+class CampaignBrief(StrictModel):
+    sender_name: str = Field(min_length=1)
+    sender_company: str = Field(min_length=1)
+    offer: str = Field(min_length=1)
+    tone: str = Field(default="Short, friendly, under 90 words, ask for a 15-min call")
+
+
+class CampaignLeadInput(StrictModel):
+    lead_id: LeadIdField
+    company_name: str = Field(min_length=1)
+    website: str = Field(min_length=1)
+    domain: DomainField
+    contact_name: str = Field(min_length=1)
+    email: str = Field(min_length=3)
+    notes: str = ""
 
 
 class HumanDecision(StrictModel):

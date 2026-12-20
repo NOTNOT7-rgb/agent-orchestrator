@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h1>Step 2: Describe your offer</h1>
+  <p class="muted">We will tailor an outreach email for each of your <strong>{{ lead_count }}</strong> leads and pause for your review before anything is sent.</p>
+
+  <form method="post" action="/campaigns/{{ campaign.campaign_id }}/generate">
+    <div class="grid-2">
+      <div class="field">
+        <label for="sender_name">Your name</label>
+        <input id="sender_name" type="text" name="sender_name" value="{{ campaign.sender_name or 'Alex Rivera' }}" required>
+      </div>
+      <div class="field">
+        <label for="sender_company">Your company</label>
+        <input id="sender_company" type="text" name="sender_company" value="{{ campaign.sender_company or 'Northstar Ops' }}" required>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="offer">What you offer</label>
+      <textarea id="offer" name="offer" placeholder="Example: We help engineering teams automate workflow approvals and cut manual handoffs in half." required>{{ campaign.offer }}</textarea>
+    </div>
+
+    <div class="field">
+      <label for="tone">Tone and direction</label>
+      <input id="tone" type="text" name="tone" value="{{ campaign.tone or 'Short, friendly, under 90 words, ask for a 15-min call' }}">
+    </div>
+
+    <div class="btn-row">
+      <a class="btn" href="/campaigns/{{ campaign.campaign_id }}/step/1">&larr; Back to Leads</a>
+      <button class="btn btn-primary" type="submit">Generate Emails</button>
+    </div>
+  </form>
+</div>
+{% endblock %}

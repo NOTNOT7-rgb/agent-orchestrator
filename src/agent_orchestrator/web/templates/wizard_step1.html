@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h1>Step 1: Add your leads</h1>
+  <p class="muted">Upload a <code>.csv</code> or <code>.xlsx</code> spreadsheet with columns like <code>company</code>, <code>website</code>, <code>contact_name</code>, <code>email</code>, and <code>notes</code>, or try our sample list right away.</p>
+
+  <div class="grid-2">
+    <form method="post" action="/campaigns/{{ campaign.campaign_id }}/leads/upload" enctype="multipart/form-data">
+      <div class="field">
+        <label for="lead-file">Upload spreadsheet (.csv or .xlsx)</label>
+        <input id="lead-file" type="file" name="file" accept=".csv,.xlsx" required>
+      </div>
+      <button class="btn btn-primary" type="submit">Upload Leads</button>
+    </form>
+
+    <div>
+      <p class="muted" style="margin-top:0;">Want to test the workflow before preparing a file?</p>
+      <form method="post" action="/campaigns/{{ campaign.campaign_id }}/leads/demo">
+        <button class="btn" type="submit">Use demo leads</button>
+      </form>
+    </div>
+  </div>
+</div>
+
+{% if row_errors %}
+<div class="alert alert-warn">
+  <strong>Rows skipped due to validation issues:</strong>
+  <ul style="margin: 0.4rem 0 0 1.2rem;">
+    {% for err in row_errors %}
+    <li>Row {{ err.row_number }}: {{ err.message }}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<div class="card">
+  <div class="btn-row" style="justify-content: space-between; margin-bottom: 0.85rem;">
+    <h2 style="margin:0;">Loaded leads ({{ leads|length }})</h2>
+    {% if leads %}
+    <a class="btn btn-primary" href="/campaigns/{{ campaign.campaign_id }}/step/2">Next: Campaign / Offer &rarr;</a>
+    {% endif %}
+  </div>
+
+  {% if leads %}
+  <table>
+    <thead>
+      <tr>
+        <th>Company</th>
+        <th>Website</th>
+        <th>Contact</th>
+        <th>Email</th>
+        <th>Notes</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for lead in leads %}
+      <tr>
+        <td>{{ lead.company_name }}</td>
+        <td>{{ lead.domain }}</td>
+        <td>{{ lead.contact_name }}</td>
+        <td>{{ lead.email }}</td>
+        <td>{{ lead.notes }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">No leads loaded yet for this campaign. Upload a file or click <strong>Use demo leads</strong>.</p>
+  {% endif %}
+</div>
+{% endblock %}

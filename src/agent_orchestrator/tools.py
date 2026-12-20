@@ -123,6 +123,7 @@ def build_default_registry(
     provider: DeterministicOfflineProvider,
     *,
     policy_overrides: dict[str, ToolPolicy] | None = None,
+    min_call_budget: int | None = None,
 ) -> ToolRegistry:
     """Create the default guardrailed tool registry backed by `provider`."""
     overrides = policy_overrides or {}
@@ -231,6 +232,13 @@ def build_default_registry(
     }
     for policy in default_policies:
         final_policy = overrides.get(policy.tool_name, policy)
+        if min_call_budget is not None and policy.tool_name not in overrides:
+            final_policy = final_policy.model_copy(
+                update={
+                    "max_calls_per_task": max(final_policy.max_calls_per_task, min_call_budget),
+                    "max_calls_per_run": max(final_policy.max_calls_per_run, min_call_budget * 2),
+                }
+            )
         registry.register(final_policy, handlers[policy.tool_name])
     return registry
 
@@ -560,7 +568,10 @@ class GuardedToolExecutor:
                        g.payload_digest AS gate_digest, g.proposed_action_json
                 FROM human_decisions d
                 JOIN human_gates g ON g.gate_id = d.gate_id
-                WHERE d.run_id = ? AND d.task_id = ? AND d.action = ?
+                WHERE d.run_id = ?
+                  AND d.task_id = ?
+                  AND d.action = ?
+                  AND g.status = 'resolved'
                 ORDER BY d.decided_at DESC
                 LIMIT 1;
                 """,

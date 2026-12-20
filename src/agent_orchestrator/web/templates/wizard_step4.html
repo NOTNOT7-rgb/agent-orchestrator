@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h1>Step 4: Send / Results</h1>
+
+  {% if is_dry_run %}
+  <div class="alert alert-success">
+    <strong>Dry-run mode is ON by default.</strong> Nothing external will be sent. Running this step writes local simulated receipts only.
+  </div>
+  {% else %}
+  <div class="alert alert-warn">
+    <strong>Live sending is configured ({{ send_label }}).</strong> Clicking Send will deliver real emails through your configured mail provider.
+  </div>
+  {% endif %}
+
+  {% if not summary %}
+    <p>You have <strong>{{ approved_count }}</strong> approved email(s) ready to dispatch.</p>
+    <form
+      method="post"
+      action="/campaigns/{{ campaign.campaign_id }}/send"
+      {% if not is_dry_run %}
+      onsubmit="return confirm('You are about to send {{ approved_count }} real emails.');"
+      {% endif %}
+    >
+      <div class="btn-row">
+        <a class="btn" href="/campaigns/{{ campaign.campaign_id }}/step/3">&larr; Back to Review</a>
+        {% if is_dry_run %}
+        <button class="btn btn-primary" type="submit">Run Dry Run ({{ approved_count }} emails)</button>
+        {% else %}
+        <button class="btn btn-primary" type="submit">Send Approved Emails ({{ approved_count }})</button>
+        {% endif %}
+      </div>
+    </form>
+  {% else %}
+    {% if summary.delivery_mode == "dry_run" %}
+    <div class="alert alert-success">Dry run: {{ summary.sent_count + summary.replayed_count }} emails simulated</div>
+    {% endif %}
+
+    <div class="grid-3" style="margin-bottom: 1.25rem;">
+      <div class="stat-box">
+        <div class="stat-num">{{ summary.sent_count + summary.replayed_count }}</div>
+        <div class="muted">{% if summary.delivery_mode == "dry_run" %}Simulated{% else %}Sent{% endif %}</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-num">{{ summary.failed_count }}</div>
+        <div class="muted">Failed</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-num">{{ summary.skipped_count }}</div>
+        <div class="muted">Skipped</div>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>Recipient</th>
+          <th>Company Domain</th>
+          <th>Status</th>
+          <th>Details</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in summary.receipts %}
+        <tr>
+          <td>{{ item.recipient_email }}</td>
+          <td>{{ item.domain }}</td>
+          <td>
+            {% if item.status == "failed" %}
+            <span class="pill pill-live">Failed</span>
+            {% elif item.delivery_mode == "dry_run" %}
+            <span class="pill pill-safe">Simulated</span>
+            {% elif item.status == "replayed" %}
+            <span class="pill pill-safe">Sent (already delivered)</span>
+            {% else %}
+            <span class="pill pill-safe">Sent</span>
+            {% endif %}
+          </td>
+          <td>{{ item.error_message or ("Delivery mode: " + item.delivery_mode) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+
+    <div class="btn-row" style="margin-top: 1rem;">
+      <form method="post" action="/campaigns/new">
+        <button class="btn btn-primary" type="submit">Start Another Campaign</button>
+      </form>
+      <a class="btn" href="/campaigns/{{ campaign.campaign_id }}/step/3">Back to Review</a>
+    </div>
+  {% endif %}
+</div>
+{% endblock %}

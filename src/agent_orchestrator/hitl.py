@@ -81,6 +81,70 @@ class HITLGateManager:
         )
         return self._persist_gate(state, task_id, gate)
 
+    def refresh_irreversible_gate(
+        self,
+        state: RunState,
+        task_id: TaskId,
+        proposed_action: dict[str, Any],
+        *,
+        summary: str,
+    ) -> tuple[RunState, HumanGate, bool]:
+        """Supersede stale gates after draft edits or selection and enforce re-approval."""
+        task = state.tasks[task_id]
+        was_approved = task.status == TaskStatus.PENDING and self._has_any_resolved_approval(
+            state.run_id, task_id
+        )
+        new_digest = compute_payload_digest(proposed_action)
+        now = utc_now()
+
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE human_gates
+                SET status = 'superseded', resolved_at = COALESCE(resolved_at, ?)
+                WHERE run_id = ? AND task_id = ? AND status IN ('open', 'resolved');
+                """,
+                (now.isoformat(), state.run_id, task_id),
+            )
+
+        current_state = state
+        if task.status == TaskStatus.AWAITING_HUMAN:
+            reset_task = transition_task(task, TaskStatus.PENDING, now=now)
+            tasks = dict(state.tasks)
+            tasks[task_id] = reset_task
+            draft_state = state.model_copy(
+                update={"tasks": tasks, "active_gate": None, "updated_at": now}
+            )
+            current_state = draft_state.model_copy(
+                update={"status": compute_run_status(draft_state)}
+            )
+            self.short_term.save_checkpoint(current_state)
+
+        next_state, new_gate = self.open_irreversible_gate(
+            current_state,
+            task_id,
+            proposed_action,
+            summary=summary,
+        )
+        invalidated = was_approved and not self.has_valid_approval(
+            state.run_id, task_id, new_digest
+        )
+        return next_state, new_gate, invalidated
+
+    def _has_any_resolved_approval(self, run_id: RunId, task_id: TaskId) -> bool:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1
+                FROM human_decisions d
+                JOIN human_gates g ON g.gate_id = d.gate_id
+                WHERE d.run_id = ? AND d.task_id = ? AND d.action = ? AND g.status = 'resolved'
+                LIMIT 1;
+                """,
+                (run_id, task_id, HumanAction.APPROVE.value),
+            ).fetchone()
+        return row is not None
+
     def open_retry_exhausted_gate(
         self,
         state: RunState,
@@ -249,6 +313,7 @@ class HITLGateManager:
                   AND d.action = ?
                   AND d.payload_digest = ?
                   AND g.payload_digest = ?
+                  AND g.status = 'resolved'
                 LIMIT 1;
                 """,
                 (run_id, task_id, HumanAction.APPROVE.value, payload_digest, payload_digest),
