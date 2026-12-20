@@ -293,7 +293,7 @@ class CampaignService:
         )
         state = sup.start_run(f"Outreach campaign for {brief.sender_company}: {brief.offer}")
 
-        if state.status == RunStatus.FAILED:
+        if state.status in {RunStatus.FAILED, RunStatus.ABORTED}:
             msg = _friendly_error(state.error_message)
             self._set_error(campaign_id, msg)
             raise CampaignError(msg)
@@ -376,6 +376,7 @@ class CampaignService:
         """Update a draft's subject/body and force re-approval if already approved."""
         campaign = self._require_campaign(campaign_id)
         state = self._require_run_state(campaign)
+        self._ensure_review_mutable(state)
         clean_subject = subject.strip()
         clean_body = body.strip()
         if not clean_subject or not clean_body:
@@ -405,6 +406,7 @@ class CampaignService:
         """Re-draft selected emails using the active provider and invalidate stale approvals."""
         campaign = self._require_campaign(campaign_id)
         state = self._require_run_state(campaign)
+        self._ensure_review_mutable(state)
         if not draft_ids:
             raise CampaignError("Select at least one email to re-generate.")
 
@@ -522,6 +524,7 @@ class CampaignService:
         """Approve all or a selected subset of drafts via HITLGateManager."""
         campaign = self._require_campaign(campaign_id)
         state = self._require_run_state(campaign)
+        self._ensure_review_mutable(state)
         all_drafts = self._drafts_from_state(state)
         if not all_drafts:
             raise CampaignError("No drafted emails found to approve.")
@@ -599,6 +602,7 @@ class CampaignService:
         """Reject the open HITL gate so zero emails are sent."""
         campaign = self._require_campaign(campaign_id)
         state = self._require_run_state(campaign)
+        self._ensure_review_mutable(state)
         gate = self.hitl.inspect_gate(state.run_id)
         if gate is not None and gate.status == "open":
             self.hitl.submit_decision(
@@ -629,6 +633,16 @@ class CampaignService:
 
         if state.status == RunStatus.COMPLETED:
             return self._build_send_summary(campaign, state)
+        if send_task.status == TaskStatus.RUNNING:
+            raise CampaignError("Sending is already in progress — refresh this page in a moment.")
+        if state.status == RunStatus.ABORTED:
+            raise CampaignError(_friendly_error(state.error_message))
+        if state.active_gate and state.active_gate.reason == GateReason.RETRY_EXHAUSTED:
+            raise CampaignError(_friendly_error(state.active_gate.last_error))
+        if send_task.status == TaskStatus.FAILED:
+            raise CampaignError(
+                _friendly_error(send_task.last_error or campaign.last_error or state.error_message)
+            )
 
         approved_drafts = send_task.input_payload.get("drafts", [])
         proposed_action = {
@@ -671,7 +685,9 @@ class CampaignService:
             max_steps_per_run=max(200, len(leads) * 6),
         )
         resumed = sup.resume_run(state.run_id)
-        if resumed.status == RunStatus.FAILED:
+        if resumed.status == RunStatus.RUNNING:
+            raise CampaignError("Sending is already in progress — refresh this page in a moment.")
+        if resumed.status in {RunStatus.FAILED, RunStatus.ABORTED}:
             msg = _friendly_error(resumed.error_message)
             self._set_error(campaign_id, msg)
             raise CampaignError(msg)
@@ -712,6 +728,28 @@ class CampaignService:
             receipts=receipts,
             run_status=state.status,
         )
+
+    def _ensure_review_mutable(self, state: RunState) -> None:
+        send_task = state.tasks.get(TaskId("send_outreach"))
+        if send_task is None:
+            raise CampaignError("Send stage not found. Return to Step 2 to generate emails.")
+        if send_task.status == TaskStatus.COMPLETED:
+            raise CampaignError(
+                "This campaign has already been sent. "
+                "Start a new campaign or return to Step 2 to generate a fresh batch."
+            )
+        if send_task.status == TaskStatus.RUNNING:
+            raise CampaignError("Sending is currently in progress.")
+        if send_task.status == TaskStatus.FAILED or state.status == RunStatus.ABORTED:
+            raise CampaignError(
+                "This draft run has ended. Return to Step 2 and click 'Generate Emails' "
+                "to start a new review."
+            )
+        if state.active_gate and state.active_gate.reason == GateReason.RETRY_EXHAUSTED:
+            raise CampaignError(
+                "Retries were exhausted during delivery. Return to Step 2 and click "
+                "'Generate Emails' to start a new review."
+            )
 
     def _require_campaign(self, campaign_id: CampaignId) -> CampaignRecord:
         campaign = self.get_campaign(campaign_id)

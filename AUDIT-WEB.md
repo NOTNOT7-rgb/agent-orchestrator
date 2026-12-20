@@ -1,6 +1,6 @@
 # Adversarial Web UI Audit: `NOTNOT7-rgb/agent-orchestrator` (`42a3d74`)
 
-> **TL;DR Verdict:** The core approval-binding and dry-run invariants from `agent-orchestrator` held up well under porting—SHA-256 `payload_digest` invalidation on draft edits blocks unapproved sends (`campaigns.py:640-657`), Jinja2 autoescaping blocks CSV XSS, secrets stay masked in HTML/logs/traces, and schema `v3 -> v4` migration preserves existing data and FTS5 triggers. However, adversarial testing exposed **three P0 bugs**: (1) a two-transaction TOCTOU race in `GuardedToolExecutor` (`tools.py:349-437`) where concurrent requests execute the same external side effect twice (`handler_calls: 2`), alongside an in-flight `/send` gate-invalidation race (`campaigns.py:641-657`); (2) an unhandled HTTP 500 crash loop (`InvalidTransitionError: failed|completed -> awaiting_human` / `HITLGateError`) whenever a user edits/regenerates/approves after clicking **Reject**, revisits Step 3 after sending, or hits a Step 4 auth/transient failure—compounded by `/step/4` discarding its own error message (`app.py:395-401`); and (3) `CampaignService` silently ignoring `RunStatus.ABORTED` (`campaigns.py:296, 674`), causing kill-switch or step-cap halts to report `"Dry run: 0 emails simulated"`. Do not expose this app beyond `127.0.0.1` or put real SMTP/API keys in front of paying customers until these are fixed.
+> **TL;DR Verdict:** The core approval-binding and dry-run invariants from `agent-orchestrator` held up well under porting—SHA-256 `payload_digest` invalidation on draft edits blocks unapproved sends (`campaigns.py:640-657`), Jinja2 autoescaping blocks CSV XSS, secrets stay masked in HTML/logs/traces, and schema `v3 -> v4` migration preserves existing data and FTS5 triggers. However, adversarial testing exposed **three P0 bugs**: (1) a two-transaction TOCTOU race in `GuardedToolExecutor` (`tools.py:349-437`) where concurrent requests execute the same external side effect twice (`handler_calls: 2`), alongside an in-flight `/send` gate-invalidation race (`campaigns.py:641-657`) **[fixed on branch]**; (2) an unhandled HTTP 500 crash loop (`InvalidTransitionError: failed|completed -> awaiting_human` / `HITLGateError`) whenever a user edits/regenerates/approves after clicking **Reject**, revisits Step 3 after sending, or hits a Step 4 auth/transient failure—compounded by `/step/4` discarding its own error message (`app.py:395-401`) **[fixed on branch]**; and (3) `CampaignService` silently ignoring `RunStatus.ABORTED` (`campaigns.py:296, 674`), causing kill-switch or step-cap halts to report `"Dry run: 0 emails simulated"` **[fixed on branch]**. Do not expose this app beyond `127.0.0.1` or put real SMTP/API keys in front of paying customers until the P0 fixes are merged to `main` and open P1/P2 findings are addressed.
 
 ---
 
@@ -59,7 +59,8 @@ Verified directly via code trace, live Uvicorn HTTP requests, SQLite inspection,
 
 ## 2. Findings Ranked P0 / P1 / P2
 
-### P0-1: Non-atomic two-phase `tool_executions` idempotency allows concurrent double-execution (`TOCTOU`), plus live `/send` race invalidates approval mid-flight
+### P0-1: Non-atomic two-phase `tool_executions` idempotency allows concurrent double-execution (`TOCTOU`), plus live `/send` race invalidates approval mid-flight — **fixed on branch** (`audit/web-ui-review`)
+- **Status:** **fixed on branch** (`tools.py` `_claim_intent_or_replay` inside single `BEGIN IMMEDIATE` transaction; `campaigns.py` guards `TaskStatus.RUNNING` before/after `resume_run`; regression test `test_atomic_tool_execution_and_concurrent_send_prevent_double_send` in `tests/test_web_ui.py`).
 - **Evidence:** `src/agent_orchestrator/tools.py:349-437, 468-496`; `src/agent_orchestrator/web/campaigns.py:641-657`.
   - `_check_idempotency_replay()` reads `tool_executions` in one connection (`tools.py:475`), while `_mark_intent()` later opens a second transaction (`tools.py:412`) running `INSERT ... ON CONFLICT(idempotency_key) DO UPDATE SET status = 'intent'`.
   - Concurrent `GuardedToolExecutor.execute()` probe (`task-647`) with a `threading.Barrier(2)` and slow `0.2s` handler produced:
@@ -76,7 +77,8 @@ Verified directly via code trace, live Uvicorn HTTP requests, SQLite inspection,
 
 ---
 
-### P0-2: Post-Reject, Post-Completed, and Post-Error Step-3/Step-4 actions throw unhandled HTTP 500 crashes and swallow send failures
+### P0-2: Post-Reject, Post-Completed, and Post-Error Step-3/Step-4 actions throw unhandled HTTP 500 crashes and swallow send failures — **fixed on branch** (`audit/web-ui-review`)
+- **Status:** **fixed on branch** (`campaigns.py` `_ensure_review_mutable` and terminal/retry guards in `send_approved`; `app.py` preserves Step-4 failure messages; `wizard_step3.html`/`wizard_step4.html` render safe recovery navigation; regression test `test_post_reject_completed_and_failed_states_return_clean_messages_without_500` in `tests/test_web_ui.py`).
 - **Evidence:** `src/agent_orchestrator/state_machine.py:46-47` (`COMPLETED: frozenset()`, `FAILED: frozenset()`); `src/agent_orchestrator/hitl.py:123, 343-348`; `src/agent_orchestrator/web/campaigns.py:565-576, 641-657`; `src/agent_orchestrator/web/app.py:395-401`; `src/agent_orchestrator/web/templates/wizard_step3.html:12, 47-57`.
   - Observed exceptions in probes (`task-629`, `task-641`, `task-647`, `task-659`):
     - Reject -> Save Draft: `EDIT_AFTER_REJECT -> CRASH: InvalidTransitionError Illegal task transition for send_outreach: failed -> awaiting_human` (HTTP `500` in TestClient; caused `uvicorn`/`httpx` `ReadTimeout` on live TCP).
@@ -96,7 +98,8 @@ Verified directly via code trace, live Uvicorn HTTP requests, SQLite inspection,
 
 ---
 
-### P0-3: `RunStatus.ABORTED` (Kill Switch and `max_steps_per_run`) is silently ignored by the web UI
+### P0-3: `RunStatus.ABORTED` (Kill Switch and `max_steps_per_run`) is silently ignored by the web UI — **fixed on branch** (`audit/web-ui-review`)
+- **Status:** **fixed on branch** (`campaigns.py` checks `RunStatus.ABORTED` alongside `RunStatus.FAILED` in `save_offer_and_generate` and `send_approved`; regression test `test_kill_switch_abort_surfaces_error_on_generate_and_send` in `tests/test_web_ui.py`).
 - **Evidence:** `src/agent_orchestrator/web/campaigns.py:296-305` (`save_offer_and_generate`) and `674-682` (`send_approved`). Both only check `status == RunStatus.FAILED` and `GateReason.RETRY_EXHAUSTED`, omitting `RunStatus.ABORTED`.
   - Observed live probe (`task-659`) with `set_kill_switch(db, True, reason="Audit halt")`:
     - Step 2 Generate: `KS_STEP2_GEN: 200 .../step/2?error=Click+'Generate+Emails'+to+create+drafts+first.` (hid kill switch reason).

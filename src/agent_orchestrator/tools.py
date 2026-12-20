@@ -340,6 +340,29 @@ class GuardedToolExecutor:
                 args=args_for_hash,
             )
 
+        concurrent_replay = self._claim_intent_or_replay(
+            idempotency_key=effective_key,
+            run_id=run_id,
+            task_id=task_id,
+            agent_role=agent_role,
+            tool_name=tool_name,
+            risk_level=policy.risk_level,
+            args_hash=args_hash,
+        )
+        if concurrent_replay is not None:
+            self.trace_logger.emit(
+                run_id=run_id,
+                task_id=task_id,
+                agent_role=agent_role,
+                event_type=EventType.TOOL_RESULT,
+                details={
+                    "tool_name": tool_name,
+                    "replayed": True,
+                    "idempotency_key": effective_key,
+                },
+            )
+            return concurrent_replay
+
         self.trace_logger.emit(
             run_id=run_id,
             task_id=task_id,
@@ -351,16 +374,6 @@ class GuardedToolExecutor:
                 "idempotency_key": effective_key,
                 "args_hash": args_hash,
             },
-        )
-
-        self._record_intent(
-            idempotency_key=effective_key,
-            run_id=run_id,
-            task_id=task_id,
-            agent_role=agent_role,
-            tool_name=tool_name,
-            risk_level=policy.risk_level,
-            args_hash=args_hash,
         )
 
         handler_args = dict(args)
@@ -397,7 +410,7 @@ class GuardedToolExecutor:
             usage=usage,
         )
 
-    def _record_intent(
+    def _claim_intent_or_replay(
         self,
         *,
         idempotency_key: IdempotencyKey,
@@ -407,21 +420,46 @@ class GuardedToolExecutor:
         tool_name: str,
         risk_level: RiskLevel,
         args_hash: str,
-    ) -> None:
+    ) -> ToolExecutionResult | None:
         now_iso = utc_now().isoformat()
         with self.db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT tool_name, args_hash, status, result_json
+                FROM tool_executions
+                WHERE idempotency_key = ?;
+                """,
+                (idempotency_key,),
+            ).fetchone()
+            if row is not None:
+                replay = self._evaluate_existing_execution(
+                    row=row,
+                    idempotency_key=idempotency_key,
+                    args_hash=args_hash,
+                    tool_name=tool_name,
+                )
+                if replay is not None:
+                    return replay
+                conn.execute(
+                    """
+                    UPDATE tool_executions
+                    SET status = 'intent',
+                        error_message = NULL,
+                        started_at = ?,
+                        completed_at = NULL
+                    WHERE idempotency_key = ? AND status = 'failed';
+                    """,
+                    (now_iso, idempotency_key),
+                )
+                return None
+
             conn.execute(
                 """
                 INSERT INTO tool_executions (
                     idempotency_key, run_id, task_id, agent_role, tool_name,
                     risk_level, args_hash, status, result_json, error_message,
                     created_at, started_at, completed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'intent', NULL, NULL, ?, ?, NULL)
-                ON CONFLICT(idempotency_key) DO UPDATE SET
-                    status = 'intent',
-                    error_message = NULL,
-                    started_at = excluded.started_at,
-                    completed_at = NULL;
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'intent', NULL, NULL, ?, ?, NULL);
                 """,
                 (
                     idempotency_key,
@@ -435,6 +473,7 @@ class GuardedToolExecutor:
                     now_iso,
                 ),
             )
+        return None
 
     def _mark_completed(self, idempotency_key: IdempotencyKey, raw_output: dict[str, Any]) -> None:
         now_iso = utc_now().isoformat()
@@ -465,24 +504,14 @@ class GuardedToolExecutor:
                 (error_message, now_iso, idempotency_key),
             )
 
-    def _check_idempotency_replay(
+    def _evaluate_existing_execution(
         self,
         *,
+        row: Any,
         idempotency_key: IdempotencyKey,
         args_hash: str,
         tool_name: str,
     ) -> ToolExecutionResult | None:
-        with self.db.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT tool_name, args_hash, status, result_json
-                FROM tool_executions
-                WHERE idempotency_key = ?;
-                """,
-                (idempotency_key,),
-            ).fetchone()
-        if row is None:
-            return None
         if row["tool_name"] != tool_name or row["args_hash"] != args_hash:
             raise GuardrailError(
                 f"Idempotency key {idempotency_key!r} conflicts with existing execution payload"
@@ -504,6 +533,31 @@ class GuardedToolExecutor:
             replayed=True,
             idempotency_key=idempotency_key,
             usage=None,
+        )
+
+    def _check_idempotency_replay(
+        self,
+        *,
+        idempotency_key: IdempotencyKey,
+        args_hash: str,
+        tool_name: str,
+    ) -> ToolExecutionResult | None:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT tool_name, args_hash, status, result_json
+                FROM tool_executions
+                WHERE idempotency_key = ?;
+                """,
+                (idempotency_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._evaluate_existing_execution(
+            row=row,
+            idempotency_key=idempotency_key,
+            args_hash=args_hash,
+            tool_name=tool_name,
         )
 
     def _enforce_caps(self, *, run_id: RunId, task_id: TaskId, policy: ToolPolicy) -> None:

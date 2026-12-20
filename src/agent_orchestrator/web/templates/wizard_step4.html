@@ -14,6 +14,7 @@
   {% endif %}
 
   {% if not summary %}
+    {% if can_send %}
     <p>You have <strong>{{ approved_count }}</strong> approved email(s) ready to dispatch.</p>
     <form
       method="post"
@@ -31,6 +32,12 @@
         {% endif %}
       </div>
     </form>
+    {% else %}
+    <div class="btn-row">
+      <a class="btn btn-primary" href="/campaigns/{{ campaign.campaign_id }}/step/2">&larr; Return to Step 2: Generate Fresh Drafts</a>
+      <a class="btn" href="/settings">Open Settings</a>
+    </div>
+    {% endif %}
   {% else %}
     {% if summary.delivery_mode == "dry_run" %}
     <div class="alert alert-success">Dry run: {{ summary.sent_count + summary.replayed_count }} emails simulated</div>
