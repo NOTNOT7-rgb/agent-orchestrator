@@ -6,12 +6,15 @@
 
   {% if approval_invalidated %}
   <div class="alert alert-warn">Draft changed — please approve again.</div>
+  {% elif is_completed %}
+  <div class="alert alert-success">These drafts have already been sent. View results in Step 4 or start a fresh batch from Step 2.</div>
   {% elif is_approved %}
   <div class="alert alert-success">These drafts are approved. Continue to Step 4 when you are ready to send.</div>
-  {% elif is_rejected %}
-  <div class="alert alert-warn">Drafts rejected — no emails will be sent. Edit or re-generate drafts to start a new review.</div>
+  {% elif not can_modify %}
+  <div class="alert alert-warn">Drafts ended without sending — return to Step 2 and click <strong>Generate Emails</strong> to start a new review.</div>
   {% endif %}
 
+  {% if can_modify %}
   <form id="review-form" method="post" action="/campaigns/{{ campaign.campaign_id }}/review">
     <div class="btn-row">
       <button class="btn" type="button" onclick="toggleAllDrafts(true)">Select All</button>
@@ -25,6 +28,14 @@
       {% endif %}
     </div>
   </form>
+  {% else %}
+  <div class="btn-row">
+    <a class="btn btn-primary" href="/campaigns/{{ campaign.campaign_id }}/step/2">&larr; Back to Step 2: Generate Fresh Drafts</a>
+    {% if is_completed %}
+    <a class="btn" href="/campaigns/{{ campaign.campaign_id }}/step/4">Go to Step 4: Send / Results &rarr;</a>
+    {% endif %}
+  </div>
+  {% endif %}
 </div>
 
 {% for draft in drafts %}
@@ -47,13 +58,15 @@
   <form method="post" action="/campaigns/{{ campaign.campaign_id }}/drafts/{{ draft.draft_id }}/edit">
     <div class="field">
       <label for="subject_{{ draft.draft_id }}">Subject</label>
-      <input id="subject_{{ draft.draft_id }}" type="text" name="subject" value="{{ draft.subject }}" required>
+      <input id="subject_{{ draft.draft_id }}" type="text" name="subject" value="{{ draft.subject }}" {% if not can_modify %}readonly{% endif %} required>
     </div>
     <div class="field">
       <label for="body_{{ draft.draft_id }}">Body</label>
-      <textarea id="body_{{ draft.draft_id }}" name="body" required>{{ draft.body }}</textarea>
+      <textarea id="body_{{ draft.draft_id }}" name="body" {% if not can_modify %}readonly{% endif %} required>{{ draft.body }}</textarea>
     </div>
+    {% if can_modify %}
     <button class="btn" type="submit">Save Draft</button>
+    {% endif %}
   </form>
 </div>
 {% endfor %}

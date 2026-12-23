@@ -11,7 +11,14 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from agent_orchestrator.db import Database
-from agent_orchestrator.types import CampaignBrief, CampaignId, TaskId, TaskStatus
+from agent_orchestrator.types import (
+    CampaignBrief,
+    CampaignId,
+    GateReason,
+    RunStatus,
+    TaskId,
+    TaskStatus,
+)
 from agent_orchestrator.web.campaigns import CampaignError, CampaignRecord, CampaignService
 from agent_orchestrator.web.lead_importer import parse_leads_file
 from agent_orchestrator.web.settings_store import AppSettings, SettingsStore
@@ -281,6 +288,13 @@ def create_app(db_path: Path | str, traces_dir: Path | str) -> FastAPI:
         send_task = state.tasks.get(TaskId("send_outreach"))
         rejected = send_task is not None and send_task.status == TaskStatus.FAILED
         completed = send_task is not None and send_task.status == TaskStatus.COMPLETED
+        retry_exhausted = (
+            state.active_gate is not None
+            and state.active_gate.reason == GateReason.RETRY_EXHAUSTED
+        )
+        can_modify = not (
+            rejected or completed or retry_exhausted or state.status == RunStatus.ABORTED
+        )
         effective_notice = notice
         if campaign.approval_invalidated and not effective_notice:
             effective_notice = "Draft changed — please approve again."
@@ -299,6 +313,7 @@ def create_app(db_path: Path | str, traces_dir: Path | str) -> FastAPI:
                 "is_approved": approved,
                 "is_rejected": rejected,
                 "is_completed": completed,
+                "can_modify": can_modify,
                 "approval_invalidated": campaign.approval_invalidated,
             }
         )
@@ -391,13 +406,25 @@ def create_app(db_path: Path | str, traces_dir: Path | str) -> FastAPI:
         approved = service.is_approved(campaign)
         send_task = state.tasks[TaskId("send_outreach")]
         approved_count = len(send_task.input_payload.get("drafts", []))
+        err_text = error or campaign.last_error
+        is_terminal_or_halted = (
+            send_task.status in {TaskStatus.FAILED, TaskStatus.RUNNING}
+            or state.status == RunStatus.ABORTED
+            or (
+                state.active_gate is not None
+                and state.active_gate.reason == GateReason.RETRY_EXHAUSTED
+            )
+        )
 
-        if summary is None and not approved:
+        if summary is None and not approved and not (is_terminal_or_halted and err_text):
             return _redirect(
                 f"/campaigns/{campaign.campaign_id}/step/3",
-                error="Draft changed — please approve again."
-                if campaign.approval_invalidated
-                else "Please review and approve your drafts first.",
+                error=err_text
+                or (
+                    "Draft changed — please approve again."
+                    if campaign.approval_invalidated
+                    else "Please review and approve your drafts first."
+                ),
             )
 
         ctx = _nav_context(
@@ -405,12 +432,13 @@ def create_app(db_path: Path | str, traces_dir: Path | str) -> FastAPI:
             campaign,
             active_step=4,
             notice=notice,
-            error=error or campaign.last_error,
+            error=err_text,
         )
         ctx.update(
             {
                 "approved_count": approved_count,
                 "is_approved": approved,
+                "can_send": approved and not is_terminal_or_halted,
                 "summary": summary,
             }
         )
