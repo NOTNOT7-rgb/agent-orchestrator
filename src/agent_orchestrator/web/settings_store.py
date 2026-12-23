@@ -131,7 +131,7 @@ class SettingsStore:
                 model_name=cfg.ai_model or None,
             )
             return True, adapter.test_connection()
-        except (ProviderConfigError, ProviderError) as exc:
+        except (ProviderConfigError, ProviderError, ValueError) as exc:
             return False, str(exc)
 
     def test_email_connection(self, settings: AppSettings | None = None) -> tuple[bool, str]:
@@ -139,10 +139,10 @@ class SettingsStore:
         cfg = settings or self.load()
         if cfg.email_provider == "dry_run":
             return True, "Dry run mode is active — emails will be simulated locally."
-        sender = self.build_email_sender(cfg)
         try:
+            sender = self.build_email_sender(cfg)
             if isinstance(sender, (SmtpEmailSender, ResendEmailSender)):
                 return True, sender.test_connection()
             return True, "Dry run mode is active."
-        except (EmailDeliveryFatalError, EmailDeliveryTransientError) as exc:
+        except (EmailDeliveryFatalError, EmailDeliveryTransientError, ValueError) as exc:
             return False, str(exc)

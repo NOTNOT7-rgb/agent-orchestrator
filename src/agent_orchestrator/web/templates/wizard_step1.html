@@ -15,9 +15,12 @@
 
     <div>
       <p class="muted" style="margin-top:0;">Want to test the workflow before preparing a file?</p>
-      <form method="post" action="/campaigns/{{ campaign.campaign_id }}/leads/demo">
-        <button class="btn" type="submit">Use demo leads</button>
-      </form>
+      <div class="btn-row">
+        <form method="post" action="/campaigns/{{ campaign.campaign_id }}/leads/demo">
+          <button class="btn" type="submit">Use demo leads</button>
+        </form>
+        <a class="btn" href="/campaigns/sample-leads.csv">Download sample .csv</a>
+      </div>
     </div>
   </div>
 </div>

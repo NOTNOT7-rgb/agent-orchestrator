@@ -984,6 +984,12 @@ class EnvAdapterProvider(DeterministicOfflineProvider):
                 )
         else:
             raise ProviderConfigError(f"Unsupported ORCHESTRATOR_PROVIDER: {backend!r}")
+        if "\r" in self.api_key or "\n" in self.api_key:
+            raise ProviderConfigError(
+                "API key must not contain newline characters. Please re-paste your key."
+            )
+        if "\r" in self.model_name or "\n" in self.model_name:
+            raise ProviderConfigError("Model name must not contain newline characters.")
 
     def _generate_text(self, prompt: str) -> str:
         if self.backend == "openai":
@@ -1064,15 +1070,20 @@ class EnvAdapterProvider(DeterministicOfflineProvider):
         recalled_insights: Sequence[str] = (),
     ) -> tuple[EmailDraft, ProviderUsage]:
         started = time.perf_counter()
-        lead_context = json.dumps(
-            {
-                "company_name": lead.company_name,
-                "domain": lead.domain,
-                "recipient_name": lead.decision_maker_name,
-                "recipient_title": lead.decision_maker_title,
-                "notes": lead.personalization_hook,
-            },
-            sort_keys=True,
+        lead_context = (
+            json.dumps(
+                {
+                    "company_name": lead.company_name,
+                    "domain": lead.domain,
+                    "recipient_name": lead.decision_maker_name,
+                    "recipient_title": lead.decision_maker_title,
+                    "notes": lead.personalization_hook,
+                },
+                sort_keys=True,
+            )
+            .replace("</", "<\\/")
+            .replace("<lead_data", "<\\lead_data")
+            .replace("</lead_data", "<\\/lead_data")
         )
         if self.campaign_brief is not None:
             brief = self.campaign_brief
@@ -1110,7 +1121,9 @@ class EnvAdapterProvider(DeterministicOfflineProvider):
                         subject = str(parsed["subject"]).strip()
             except json.JSONDecodeError:
                 body = raw_text
-        if not body.strip():
+        subject = subject.replace("\r", " ").replace("\n", " ").strip()[:200] or draft.subject
+        body = body.strip()[:5000]
+        if not body:
             raise ProviderError("External provider returned an empty email body.", retryable=False)
         updated = draft.model_copy(update={"subject": subject, "body": body})
         usage = self._measure_usage(prompt, updated.model_dump_json(), started)

@@ -77,6 +77,14 @@ class SmtpEmailSender:
         self.from_address = from_address.strip()
         self.use_tls = use_tls
         self.timeout_seconds = timeout_seconds
+        if "\r" in self.host or "\n" in self.host:
+            raise EmailDeliveryFatalError("SMTP host must not contain newline characters.")
+        if "\r" in self.from_address or "\n" in self.from_address:
+            raise EmailDeliveryFatalError(
+                "SMTP From address must not contain newline characters."
+            )
+        if "\r" in self.username or "\n" in self.username:
+            raise EmailDeliveryFatalError("SMTP username must not contain newline characters.")
 
     def _open_client(self) -> smtplib.SMTP:
         if not self.host:
@@ -174,6 +182,12 @@ class ResendEmailSender:
         self.api_key = api_key.strip()
         self.from_address = from_address.strip()
         self.timeout_seconds = timeout_seconds
+        if "\r" in self.api_key or "\n" in self.api_key:
+            raise EmailDeliveryFatalError("Resend API key must not contain newline characters.")
+        if "\r" in self.from_address or "\n" in self.from_address:
+            raise EmailDeliveryFatalError(
+                "Resend From address must not contain newline characters."
+            )
 
     def test_connection(self) -> str:
         """Check Resend API authentication cleanly via GET /domains."""

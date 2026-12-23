@@ -93,6 +93,7 @@
       <form method="post" action="/campaigns/new">
         <button class="btn btn-primary" type="submit">Start Another Campaign</button>
       </form>
+      <a class="btn" href="/campaigns/{{ campaign.campaign_id }}/receipts.csv">Download Receipts CSV</a>
       <a class="btn" href="/campaigns/{{ campaign.campaign_id }}/step/3">Back to Review</a>
     </div>
   {% endif %}

@@ -77,12 +77,16 @@ class SendSummary(StrictModel):
 
 def _friendly_error(raw: str | None) -> str:
     if not raw:
-        return "Could not generate emails. Check Settings or try again."
+        return "Could not complete this step. Check Settings or try again."
     lowered = raw.lower()
+    if "resend" in lowered and ("401" in lowered or "403" in lowered or "api key" in lowered):
+        return "Your Resend API key was rejected — update it in Settings or switch to Dry run."
+    if "smtp" in lowered and ("auth" in lowered or "password" in lowered or "login" in lowered):
+        return "SMTP login failed — verify your username and password in Settings."
     if "401" in lowered or "403" in lowered or "api_key" in lowered or "api key" in lowered:
         return "Your AI API key was rejected — update it in Settings or switch to Offline mode."
     if "429" in lowered:
-        return "Your AI provider rate-limited the request — wait a moment and try again."
+        return "Your provider rate-limited the request — wait a moment and try again."
     if "invalid json" in lowered or "missing expected fields" in lowered:
         return "The AI provider returned an unexpected format — try again or switch to Offline."
     return raw

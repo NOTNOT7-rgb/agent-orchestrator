@@ -81,14 +81,15 @@ See [docs/design.md](docs/design.md) for architecture diagrams and domain invari
 
 ## Verification
 
-Verified in 60s: 35 tests pass offline, no API key required (`uv run pytest`).
+Verified offline, no API key required: 56 tests pass (`uv run pytest`) and `uv run ruff check src tests` is clean.
 
 ## Design choices
 
 - No telemetry; local SQLite only (`runs`, `run_checkpoints`, `task_nodes`, `episodic_runs`, `long_term_memories`, `human_gates`, `human_decisions`, `tool_executions`, `trace_events`).
 - Approval digest is recomputed at execution time — stale approvals or tampered payloads are rejected.
-- Tool-layer idempotency via SQLite `tool_executions` (deterministic default key `run_id:task_id:tool_name:args_hash[:16]`; two-phase `intent` -> `completed`/`failed` writes).
-- Kill switch (`system_controls`) is checked at run start, every supervisor loop iteration, and each tool call.
+- Tool-layer atomic idempotency via SQLite `tool_executions` (deterministic default key `run_id:task_id:tool_name:args_hash[:16]`; two-phase `intent` -> `completed`/`failed` writes inside `BEGIN IMMEDIATE`) plus configurable per-tool execution timeouts.
+- Kill switch (`system_controls`) is checked at run start, every supervisor loop iteration, and each tool call, and surfaces explicitly as `RunStatus.ABORTED` in the web UI.
+- Web UI includes cross-origin CSRF protection (`Origin`/`Referer`/`Sec-Fetch-Site`), security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`), CR/LF credential validation, campaign switcher, sample CSV download, and formula-safe receipts CSV export.
 - Provider errors are classified (`retryable` vs non-retryable `ProviderError`) with fixed backoff (`0.5s`, `1.0s`) on retryable errors only.
 - Full audit trail: `trace_events` SQLite table plus per-run append-only JSONL files.
 
