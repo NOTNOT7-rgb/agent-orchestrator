@@ -1,17 +1,26 @@
 from __future__ import annotations
 
+import csv
+import io
 import os
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from agent_orchestrator.db import Database
-from agent_orchestrator.types import CampaignBrief, CampaignId, TaskId, TaskStatus
+from agent_orchestrator.types import (
+    CampaignBrief,
+    CampaignId,
+    GateReason,
+    RunStatus,
+    TaskId,
+    TaskStatus,
+)
 from agent_orchestrator.web.campaigns import CampaignError, CampaignRecord, CampaignService
 from agent_orchestrator.web.lead_importer import parse_leads_file
 from agent_orchestrator.web.settings_store import AppSettings, SettingsStore
@@ -110,10 +119,44 @@ def _merge_settings_from_form(
     )
 
 
+def _csv_safe(value: object) -> str:
+    """Neutralize spreadsheet formula injection in exported CSV cells."""
+    text = "" if value is None else str(value)
+    if text.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return f"'{text}"
+    return text
+
+
 def create_app(db_path: Path | str, traces_dir: Path | str) -> FastAPI:
     """Create the FastAPI web application backed by the existing SQLite orchestrator."""
     app = FastAPI(title="Agent Orchestrator", docs_url=None, redoc_url=None)
     app.mount("/static", StaticFiles(directory=str(_WEB_DIR / "static")), name="static")
+
+    @app.middleware("http")
+    async def security_and_csrf_middleware(request: Request, call_next: Any) -> Response:
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+            if fetch_site == "cross-site":
+                return JSONResponse(
+                    {"ok": False, "error": "Cross-site request blocked for your security."},
+                    status_code=403,
+                )
+            host = request.headers.get("host", "").strip().lower()
+            origin = request.headers.get("origin", "").strip()
+            referer = request.headers.get("referer", "").strip()
+            source = origin or referer
+            if source and host:
+                source_netloc = urlparse(source).netloc.lower()
+                if source_netloc and source_netloc != host:
+                    return JSONResponse(
+                        {"ok": False, "error": "Cross-origin request blocked for your security."},
+                        status_code=403,
+                    )
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        return response
 
     db = Database(db_path)
     traces_path = Path(traces_dir)
@@ -281,6 +324,13 @@ def create_app(db_path: Path | str, traces_dir: Path | str) -> FastAPI:
         send_task = state.tasks.get(TaskId("send_outreach"))
         rejected = send_task is not None and send_task.status == TaskStatus.FAILED
         completed = send_task is not None and send_task.status == TaskStatus.COMPLETED
+        retry_exhausted = (
+            state.active_gate is not None
+            and state.active_gate.reason == GateReason.RETRY_EXHAUSTED
+        )
+        can_modify = not (
+            rejected or completed or retry_exhausted or state.status == RunStatus.ABORTED
+        )
         effective_notice = notice
         if campaign.approval_invalidated and not effective_notice:
             effective_notice = "Draft changed — please approve again."
@@ -299,6 +349,7 @@ def create_app(db_path: Path | str, traces_dir: Path | str) -> FastAPI:
                 "is_approved": approved,
                 "is_rejected": rejected,
                 "is_completed": completed,
+                "can_modify": can_modify,
                 "approval_invalidated": campaign.approval_invalidated,
             }
         )
@@ -391,13 +442,25 @@ def create_app(db_path: Path | str, traces_dir: Path | str) -> FastAPI:
         approved = service.is_approved(campaign)
         send_task = state.tasks[TaskId("send_outreach")]
         approved_count = len(send_task.input_payload.get("drafts", []))
+        err_text = error or campaign.last_error
+        is_terminal_or_halted = (
+            send_task.status in {TaskStatus.FAILED, TaskStatus.RUNNING}
+            or state.status == RunStatus.ABORTED
+            or (
+                state.active_gate is not None
+                and state.active_gate.reason == GateReason.RETRY_EXHAUSTED
+            )
+        )
 
-        if summary is None and not approved:
+        if summary is None and not approved and not (is_terminal_or_halted and err_text):
             return _redirect(
                 f"/campaigns/{campaign.campaign_id}/step/3",
-                error="Draft changed — please approve again."
-                if campaign.approval_invalidated
-                else "Please review and approve your drafts first.",
+                error=err_text
+                or (
+                    "Draft changed — please approve again."
+                    if campaign.approval_invalidated
+                    else "Please review and approve your drafts first."
+                ),
             )
 
         ctx = _nav_context(
@@ -405,12 +468,13 @@ def create_app(db_path: Path | str, traces_dir: Path | str) -> FastAPI:
             campaign,
             active_step=4,
             notice=notice,
-            error=error or campaign.last_error,
+            error=err_text,
         )
         ctx.update(
             {
                 "approved_count": approved_count,
                 "is_approved": approved,
+                "can_send": approved and not is_terminal_or_halted,
                 "summary": summary,
             }
         )
@@ -487,6 +551,58 @@ def create_app(db_path: Path | str, traces_dir: Path | str) -> FastAPI:
         candidate = _merge_settings_from_form(store.load(), form)
         ok, message = store.test_email_connection(candidate)
         return JSONResponse({"ok": ok, "message": message})
+
+    @app.get("/campaigns/sample-leads.csv")
+    def download_sample_leads() -> Response:
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["company", "website", "contact_name", "email", "notes"])
+        writer.writerow([
+            "Northstar Ops",
+            "northstarops.example",
+            "Maya Patel",
+            "maya@northstarops.example",
+            "Scaling regional dispatch team",
+        ])
+        writer.writerow([
+            "Cedar Labs",
+            "cedarlabs.example",
+            "Jordan Lee",
+            "jordan@cedarlabs.example",
+            "Evaluating automated QA workflows",
+        ])
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="sample-leads.csv"'},
+        )
+
+    @app.get("/campaigns/{campaign_id}/receipts.csv")
+    def download_receipts_csv(campaign_id: str) -> Response:
+        service = _service()
+        campaign = service.get_campaign(CampaignId(campaign_id))
+        if campaign is None:
+            return Response(content="Campaign not found.", status_code=404)
+        summary = service.get_send_summary(campaign)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["recipient_email", "domain", "status", "delivery_mode", "error_message"])
+        if summary is not None:
+            for item in summary.receipts:
+                writer.writerow([
+                    _csv_safe(item.recipient_email),
+                    _csv_safe(item.domain),
+                    _csv_safe(item.status),
+                    _csv_safe(item.delivery_mode),
+                    _csv_safe(item.error_message or ""),
+                ])
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="receipts-{campaign_id}.csv"'
+            },
+        )
 
     return app
 

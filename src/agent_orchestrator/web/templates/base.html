@@ -13,6 +13,20 @@
       <div class="nav-links">
         <span class="pill">{{ ai_label }}</span>
         <span class="pill {% if is_dry_run %}pill-safe{% else %}pill-live{% endif %}">{{ send_label }}</span>
+        {% if campaigns and campaigns|length > 1 %}
+        <select
+          class="btn"
+          aria-label="Switch campaign"
+          onchange="if (this.value) window.location.href = '/campaigns/' + this.value + '/step/1';"
+          style="max-width: 190px;"
+        >
+          {% for c in campaigns %}
+          <option value="{{ c.campaign_id }}" {% if campaign and c.campaign_id == campaign.campaign_id %}selected{% endif %}>
+            {{ c.name }}
+          </option>
+          {% endfor %}
+        </select>
+        {% endif %}
         <form method="post" action="/campaigns/new" style="display:inline;">
           <button class="btn" type="submit">New Campaign</button>
         </form>

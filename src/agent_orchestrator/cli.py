@@ -661,9 +661,33 @@ def _run_web(
     port: int,
     open_browser: bool,
 ) -> int:
+    import socket
+
     import uvicorn
 
     from agent_orchestrator.web.app import create_app
+
+    # Preflight bind check so we never claim the server is running or launch a browser
+    # when the port is already occupied.
+    try:
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.bind((host, port))
+    except OSError as exc:
+        print(
+            f"Error: could not bind to {host}:{port} ({exc}). "
+            f"Try another port with --port {port + 1}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        print(
+            f"WARNING: Binding to {host}:{port} exposes Agent Orchestrator on your network "
+            "without user login. Use 127.0.0.1 for local-only use.",
+            file=sys.stderr,
+            flush=True,
+        )
 
     app = create_app(db_path, traces_dir)
     display_host = "127.0.0.1" if host == "0.0.0.0" else host

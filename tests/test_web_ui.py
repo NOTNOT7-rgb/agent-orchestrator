@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import concurrent.futures
 import io
 import json
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 from email.message import Message
@@ -12,11 +15,28 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
+import agent_orchestrator.email_sender as es_mod
 from agent_orchestrator.cli import main as cli_main
 from agent_orchestrator.db import Database
-from agent_orchestrator.types import CampaignId, RunStatus, TaskId
+from agent_orchestrator.observability import TraceLogger
+from agent_orchestrator.tools import (
+    GuardedToolExecutor,
+    IdempotencyOutcomeUnknownError,
+    ToolPolicy,
+    ToolRegistry,
+    set_kill_switch,
+)
+from agent_orchestrator.types import (
+    AgentRole,
+    CampaignId,
+    IdempotencyKey,
+    RiskLevel,
+    RunId,
+    RunStatus,
+    TaskId,
+)
 from agent_orchestrator.web.app import create_app
-from agent_orchestrator.web.campaigns import CampaignService
+from agent_orchestrator.web.campaigns import CampaignError, CampaignService
 from agent_orchestrator.web.lead_importer import parse_leads_file
 
 
@@ -563,3 +583,284 @@ def test_malformed_gemini_response_on_generate_shows_friendly_error(
     assert f"/campaigns/{cid}/step/2" in str(resp.url)
     assert "unexpected format" in resp.text
     assert "gem_secret_789" not in resp.text
+
+
+def test_atomic_tool_execution_and_concurrent_send_prevent_double_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "race.db")
+    reg = ToolRegistry()
+    calls = 0
+    call_lock = threading.Lock()
+
+    def _slow_side_effect(args: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        with call_lock:
+            calls += 1
+        time.sleep(0.2)
+        return {"ok": True}
+
+    reg.register(
+        ToolPolicy(
+            tool_name="slow_external",
+            allowed_roles=frozenset({AgentRole.RESEARCH}),
+            risk_level=RiskLevel.IRREVERSIBLE_EXTERNAL,
+            requires_approval=False,
+        ),
+        _slow_side_effect,
+    )
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO runs (
+                run_id, goal, status, max_steps_per_run, steps_taken,
+                kill_switch_halted, created_at, updated_at
+            ) VALUES ('run_race', 'g', 'running', 50, 0, 0,
+                      '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+            """
+        )
+
+    ex1 = GuardedToolExecutor(db, reg, TraceLogger(db, tmp_path / "t1"))
+    ex2 = GuardedToolExecutor(db, reg, TraceLogger(db, tmp_path / "t2"))
+    barrier = threading.Barrier(2)
+
+    def _invoke(ex: GuardedToolExecutor) -> str:
+        barrier.wait(timeout=5.0)
+        try:
+            res = ex.execute(
+                run_id=RunId("run_race"),
+                task_id=TaskId("task_race"),
+                agent_role=AgentRole.RESEARCH,
+                tool_name="slow_external",
+                args={"x": 1},
+                idempotency_key=IdempotencyKey("race_key_1"),
+            )
+            return "replayed" if res.replayed else "executed"
+        except IdempotencyOutcomeUnknownError:
+            return "blocked_intent"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut1 = pool.submit(_invoke, ex1)
+        fut2 = pool.submit(_invoke, ex2)
+        outcomes = sorted([fut1.result(), fut2.result()])
+    assert calls == 1
+    assert outcomes in (["blocked_intent", "executed"], ["executed", "replayed"])
+
+    # Verify concurrent web CampaignService.send_approved executes SMTP once and preserves gate.
+    db_web = tmp_path / "web_race.db"
+    traces_web = tmp_path / "web_race_tr"
+    client = TestClient(create_app(db_web, traces_web))
+    client.post(
+        "/settings",
+        data={
+            "ai_provider": "none",
+            "email_provider": "smtp",
+            "smtp_host": "127.0.0.1",
+            "smtp_port": "2525",
+            "smtp_from": "founder@orbitops.io",
+        },
+    )
+    cid = client.get("/", follow_redirects=False).headers["location"].split("/")[2]
+    csv_payload = (
+        b"company,website,contact_name,email,notes\n"
+        b"OneCo,oneco.io,Alice,alice@oneco.io,Valid\n"
+    )
+    client.post(
+        f"/campaigns/{cid}/leads/upload",
+        files={"file": ("one.csv", csv_payload, "text/csv")},
+    )
+    client.post(
+        f"/campaigns/{cid}/generate",
+        data={"sender_name": "S", "sender_company": "C", "offer": "O"},
+    )
+    client.post(f"/campaigns/{cid}/review", data={"action": "approve_all"})
+
+    smtp_calls = 0
+    smtp_lock = threading.Lock()
+
+    def _slow_smtp(
+        self: es_mod.SmtpEmailSender,
+        draft: object,
+        ikey: object,
+    ) -> es_mod.DeliveryResult:
+        nonlocal smtp_calls
+        with smtp_lock:
+            smtp_calls += 1
+        time.sleep(0.25)
+        return es_mod.DeliveryResult(
+            provider_message_id="mock_1",
+            status="sent",
+            delivery_mode="smtp",
+        )
+
+    monkeypatch.setattr(es_mod.SmtpEmailSender, "send", _slow_smtp)
+    send_barrier = threading.Barrier(2)
+
+    def _concurrent_send() -> tuple[str, int]:
+        svc = CampaignService(db_web, traces_web)
+        send_barrier.wait(timeout=5.0)
+        try:
+            summary = svc.send_approved(CampaignId(cid))
+            return ("sent", summary.sent_count + summary.replayed_count)
+        except CampaignError:
+            return ("in_progress", 0)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = [
+            f.result() for f in [pool.submit(_concurrent_send), pool.submit(_concurrent_send)]
+        ]
+    assert smtp_calls == 1
+    assert any(kind == "sent" and count == 1 for kind, count in results)
+    with Database(db_web).connect() as conn:
+        gates = conn.execute("SELECT status FROM human_gates;").fetchall()
+    assert [g["status"] for g in gates] == ["resolved"]
+
+
+def test_post_reject_completed_and_failed_states_return_clean_messages_without_500(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    client = TestClient(create_app(tmp_path / "states.db", tmp_path / "traces"))
+
+    # 1. Reject -> edit / regenerate / approve must NOT throw 500 InvalidTransitionError.
+    cid_rej = client.get("/", follow_redirects=False).headers["location"].split("/")[2]
+    client.post(f"/campaigns/{cid_rej}/leads/demo")
+    gen = client.post(
+        f"/campaigns/{cid_rej}/generate",
+        data={"sender_name": "A", "sender_company": "B", "offer": "C"},
+        follow_redirects=True,
+    )
+    did = re.findall(r'action="/campaigns/[^"]+/drafts/([^/]+)/edit"', gen.text)[0]
+    rej = client.post(
+        f"/campaigns/{cid_rej}/review",
+        data={"action": "reject"},
+        follow_redirects=True,
+    )
+    assert rej.status_code == 200
+    assert "Generate Emails" in rej.text
+
+    for fn in (
+        lambda: client.post(
+            f"/campaigns/{cid_rej}/drafts/{did}/edit",
+            data={"subject": "New", "body": "New body"},
+            follow_redirects=True,
+        ),
+        lambda: client.post(
+            f"/campaigns/{cid_rej}/review",
+            data={"action": "regenerate_selected", "draft_ids": [did]},
+            follow_redirects=True,
+        ),
+        lambda: client.post(
+            f"/campaigns/{cid_rej}/review",
+            data={"action": "approve_all"},
+            follow_redirects=True,
+        ),
+        lambda: client.post(f"/campaigns/{cid_rej}/send", follow_redirects=True),
+    ):
+        resp = fn()
+        assert resp.status_code == 200
+        assert "ended" in resp.text.lower() or "rejected" in resp.text.lower()
+
+    # 2. Completed campaign -> Back to Review edit/approve must NOT throw 500.
+    cid_done = client.post(
+        "/campaigns/new", data={"name": "Done"}, follow_redirects=False
+    ).headers["location"].split("/")[2]
+    client.post(f"/campaigns/{cid_done}/leads/demo")
+    g_done = client.post(
+        f"/campaigns/{cid_done}/generate",
+        data={"sender_name": "A", "sender_company": "B", "offer": "C"},
+        follow_redirects=True,
+    )
+    did_done = re.findall(r'action="/campaigns/[^"]+/drafts/([^/]+)/edit"', g_done.text)[0]
+    client.post(f"/campaigns/{cid_done}/review", data={"action": "approve_all"})
+    client.post(f"/campaigns/{cid_done}/send")
+
+    edit_done = client.post(
+        f"/campaigns/{cid_done}/drafts/{did_done}/edit",
+        data={"subject": "After", "body": "Body"},
+        follow_redirects=True,
+    )
+    assert edit_done.status_code == 200
+    assert "already been sent" in edit_done.text
+
+    # 3. Step 4 HTTP 503 exhaustion preserves error on /step/4 and Step 3 approve stays safe.
+    client.post(
+        "/settings",
+        data={
+            "ai_provider": "none",
+            "email_provider": "resend",
+            "resend_api_key": "re_test_key",
+            "resend_from": "founder@orbitops.io",
+        },
+    )
+    cid_503 = client.post(
+        "/campaigns/new", data={"name": "Retry503"}, follow_redirects=False
+    ).headers["location"].split("/")[2]
+    csv_one = (
+        b"company,website,contact_name,email,notes\n"
+        b"OneCo,oneco.io,Alice,alice@oneco.io,Valid\n"
+    )
+    client.post(
+        f"/campaigns/{cid_503}/leads/upload",
+        files={"file": ("o.csv", csv_one, "text/csv")},
+    )
+    client.post(
+        f"/campaigns/{cid_503}/generate",
+        data={"sender_name": "A", "sender_company": "B", "offer": "C"},
+    )
+    client.post(f"/campaigns/{cid_503}/review", data={"action": "approve_all"})
+
+    def _boom_503(req: urllib.request.Request, timeout: float = 0.0) -> object:
+        raise urllib.error.HTTPError(
+            req.full_url, 503, "Service Unavailable", Message(), io.BytesIO(b"down")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _boom_503)
+    res_503 = client.post(f"/campaigns/{cid_503}/send", follow_redirects=True)
+    assert res_503.status_code == 200
+    assert f"/campaigns/{cid_503}/step/4" in str(res_503.url)
+    assert "503" in res_503.text
+
+    reapp_503 = client.post(
+        f"/campaigns/{cid_503}/review",
+        data={"action": "approve_all"},
+        follow_redirects=True,
+    )
+    assert reapp_503.status_code == 200
+    assert "retries were exhausted" in reapp_503.text.lower()
+
+
+def test_kill_switch_abort_surfaces_error_on_generate_and_send(tmp_path: Path) -> None:
+    db_path = tmp_path / "ks.db"
+    client = TestClient(create_app(db_path, tmp_path / "traces"))
+
+    # Send aborted by kill switch must surface kill switch error, not "Dry run: 0 emails simulated".
+    cid1 = client.get("/", follow_redirects=False).headers["location"].split("/")[2]
+    client.post(f"/campaigns/{cid1}/leads/demo")
+    client.post(
+        f"/campaigns/{cid1}/generate",
+        data={"sender_name": "S", "sender_company": "C", "offer": "O"},
+    )
+    client.post(f"/campaigns/{cid1}/review", data={"action": "approve_all"})
+
+    set_kill_switch(Database(db_path), True, reason="Audit emergency stop")
+    r_send = client.post(f"/campaigns/{cid1}/send", follow_redirects=True)
+    assert r_send.status_code == 200
+    assert "Dry run: 0 emails" not in r_send.text
+    assert "Halted by kill switch" in r_send.text
+
+    # Generate aborted by kill switch must surface kill switch error on Step 2.
+    cid2 = client.post(
+        "/campaigns/new", data={"name": "KS2"}, follow_redirects=False
+    ).headers["location"].split("/")[2]
+    client.post(f"/campaigns/{cid2}/leads/demo")
+    r_gen = client.post(
+        f"/campaigns/{cid2}/generate",
+        data={"sender_name": "S", "sender_company": "C", "offer": "O"},
+        follow_redirects=True,
+    )
+    assert r_gen.status_code == 200
+    assert f"/campaigns/{cid2}/step/2" in str(r_gen.url)
+    assert "Halted by persistent kill switch" in r_gen.text
