@@ -108,6 +108,7 @@ class Supervisor:
         self.hitl = HITLGateManager(self.db, self.short_term, self.trace_logger)
         self.default_max_steps_per_run = max_steps_per_run
         self.default_max_retries = max_retries
+        self._last_task_failure: dict[tuple[RunId, TaskId], tuple[str, str, str]] = {}
 
     def start_run(
         self,
@@ -344,6 +345,8 @@ class Supervisor:
                 return self._halt_on_kill_switch(current, ks_reason)
 
             current = self._prepare_downstream_batches(current)
+            if current.status in {RunStatus.FAILED, RunStatus.ABORTED}:
+                return current
             ready_task = self._next_ready_task(current)
 
             if ready_task is None:
@@ -417,6 +420,33 @@ class Supervisor:
                 res2.output_payload or {},
                 excluded=set(state.recalled_domains),
             )
+            if not merged_leads:
+                self.trace_logger.emit(
+                    run_id=state.run_id,
+                    agent_role=AgentRole.SUPERVISOR,
+                    event_type=EventType.AGENT_DECISION,
+                    details={
+                        "stage": "lead_merge_dedupe",
+                        "merged_unique_leads": 0,
+                        "enrich_batch_1_count": 0,
+                        "enrich_batch_2_count": 0,
+                        "excluded_domains_count": len(state.recalled_domains),
+                        "halted": True,
+                    },
+                )
+                if state.recalled_domains:
+                    reason = (
+                        "No uncontacted leads remaining after deduplication "
+                        f"(0 leads; {len(state.recalled_domains)} previously contacted "
+                        "domains excluded)."
+                    )
+                else:
+                    reason = "No qualified leads returned by research batches (0 leads to enrich)."
+                return self._fail_on_empty_yield(
+                    state,
+                    stage="lead_merge_dedupe",
+                    reason=reason,
+                )
             if self.exclude_recalled_domains and len(merged_leads) <= 20:
                 batch1 = [lead.model_dump(mode="json") for lead in merged_leads[:10]]
                 batch2 = [lead.model_dump(mode="json") for lead in merged_leads[10:20]]
@@ -452,6 +482,22 @@ class Supervisor:
                 enr1.output_payload or {},
                 enr2.output_payload or {},
             )
+            if not enriched:
+                self.trace_logger.emit(
+                    run_id=state.run_id,
+                    agent_role=AgentRole.SUPERVISOR,
+                    event_type=EventType.AGENT_DECISION,
+                    details={
+                        "stage": "enrichment_merge",
+                        "enriched_leads_count": 0,
+                        "halted": True,
+                    },
+                )
+                return self._fail_on_empty_yield(
+                    state,
+                    stage="enrichment_merge",
+                    reason="No enriched leads available to draft outreach emails (0 leads).",
+                )
             tasks[draft_task.task_id] = draft_task.model_copy(
                 update={
                     "input_payload": {
@@ -481,6 +527,12 @@ class Supervisor:
             validated_drafts = [
                 EmailDraft.model_validate(item).model_dump(mode="json") for item in raw_drafts
             ]
+            if not validated_drafts:
+                return self._fail_on_empty_yield(
+                    state,
+                    stage="draft_merge",
+                    reason="No email drafts generated (0 drafts to send).",
+                )
             tasks[send_task.task_id] = send_task.model_copy(
                 update={"input_payload": {"drafts": validated_drafts}}
             )
@@ -549,10 +601,12 @@ class Supervisor:
             trace_logger=self.trace_logger,
         )
 
+        input_digest = compute_payload_digest(running_task.input_payload)
         attempt_started = time.perf_counter()
         try:
             result = agent.run(ctx)
         except KillSwitchActiveError as exc:
+            self._last_task_failure.pop((state.run_id, task_id), None)
             return self._halt_on_kill_switch(state, str(exc))
         except (
             ToolPermissionError,
@@ -560,14 +614,29 @@ class Supervisor:
             ApprovalRequiredError,
             UnknownToolError,
         ) as exc:
+            self._last_task_failure.pop((state.run_id, task_id), None)
             return self._fail_task_non_retryable(state, running_task, attempt_started, str(exc))
         except ProviderError as exc:
             if not exc.retryable:
+                self._last_task_failure.pop((state.run_id, task_id), None)
                 return self._fail_task_non_retryable(state, running_task, attempt_started, str(exc))
-            return self._handle_retryable_failure(state, running_task, attempt_started, str(exc))
+            return self._handle_retryable_failure(
+                state,
+                running_task,
+                attempt_started,
+                exc,
+                input_digest=input_digest,
+            )
         except Exception as exc:
-            return self._handle_retryable_failure(state, running_task, attempt_started, str(exc))
+            return self._handle_retryable_failure(
+                state,
+                running_task,
+                attempt_started,
+                exc,
+                input_digest=input_digest,
+            )
 
+        self._last_task_failure.pop((state.run_id, task_id), None)
         completed_base = transition_task(
             running_task,
             TaskStatus.COMPLETED,
@@ -586,6 +655,35 @@ class Supervisor:
             completed_task,
             from_status=running_task.status,
         )
+
+    def _previous_retry_failure(
+        self,
+        run_id: RunId,
+        task_id: TaskId,
+        running_task: TaskNode,
+    ) -> tuple[str, str, str] | None:
+        key = (run_id, task_id)
+        if key in self._last_task_failure:
+            return self._last_task_failure[key]
+        if running_task.retries_used <= 0:
+            return None
+        for event in reversed(self.trace_logger.read_trace(run_id)):
+            if event.task_id != task_id:
+                continue
+            if event.event_type in {EventType.HITL_RESUMED, EventType.HITL_PAUSED}:
+                return None
+            if event.event_type == EventType.RETRY_SCHEDULED:
+                err_type = event.details.get("error_type")
+                err_msg = event.details.get("error")
+                in_digest = event.details.get("input_digest")
+                if (
+                    isinstance(err_type, str)
+                    and isinstance(err_msg, str)
+                    and isinstance(in_digest, str)
+                ):
+                    return (err_type, err_msg, in_digest)
+                return None
+        return None
 
     def _fail_task_non_retryable(
         self,
@@ -622,10 +720,24 @@ class Supervisor:
         state: RunState,
         running_task: TaskNode,
         attempt_started: float,
-        error_msg: str,
+        exc: Exception,
+        *,
+        input_digest: str,
     ) -> RunState:
         attempt_latency_ms = round((time.perf_counter() - attempt_started) * 1000.0, 4)
-        if running_task.retries_used < running_task.max_retries:
+        error_type = type(exc).__name__
+        error_msg = str(exc)
+        current_sig = (error_type, error_msg, input_digest)
+        prev_sig = self._previous_retry_failure(state.run_id, running_task.task_id, running_task)
+        # HTTP 429 rate limits are expected to repeat identically until backoff elapses;
+        # short-circuiting them after 1 retry would defeat RETRY_BACKOFF_SECONDS.
+        is_rate_limit_429 = isinstance(exc, ProviderError) and exc.status_code == 429
+        repeated_identical = (
+            not is_rate_limit_429 and prev_sig is not None and prev_sig == current_sig
+        )
+
+        if running_task.retries_used < running_task.max_retries and not repeated_identical:
+            self._last_task_failure[(state.run_id, running_task.task_id)] = current_sig
             retrying_task = transition_task(
                 running_task,
                 TaskStatus.RETRYING,
@@ -651,11 +763,35 @@ class Supervisor:
                     "max_retries": retrying_task.max_retries,
                     "backoff_seconds": backoff_s,
                     "latency_ms": attempt_latency_ms,
+                    "error_type": error_type,
                     "error": error_msg,
+                    "input_digest": input_digest,
                 },
             )
             time.sleep(backoff_s)
             return next_state
+
+        self._last_task_failure.pop((state.run_id, running_task.task_id), None)
+        gate_error = error_msg
+        if repeated_identical:
+            gate_error = (
+                f"Short-circuited after repeated identical failure ({error_type}): {error_msg}"
+            )
+            self.trace_logger.emit(
+                run_id=state.run_id,
+                task_id=running_task.task_id,
+                agent_role=running_task.role,
+                event_type=EventType.AGENT_DECISION,
+                details={
+                    "stage": "retry_short_circuit",
+                    "attempt": running_task.attempt,
+                    "retries_used": running_task.retries_used,
+                    "max_retries": running_task.max_retries,
+                    "error_type": error_type,
+                    "error": error_msg,
+                    "input_digest": input_digest,
+                },
+            )
 
         state_with_latency = state.model_copy(
             update={
@@ -674,9 +810,38 @@ class Supervisor:
         paused_state, _gate = self.hitl.open_retry_exhausted_gate(
             state_with_latency,
             running_task.task_id,
-            last_error=error_msg,
+            last_error=gate_error,
         )
         return paused_state
+
+    def _fail_on_empty_yield(
+        self,
+        state: RunState,
+        *,
+        stage: str,
+        reason: str,
+    ) -> RunState:
+        now = utc_now()
+        failed = state.model_copy(
+            update={
+                "status": RunStatus.FAILED,
+                "error_message": reason,
+                "updated_at": now,
+                "completed_at": now,
+            }
+        )
+        self.short_term.save_checkpoint(failed)
+        self.trace_logger.emit(
+            run_id=failed.run_id,
+            agent_role=AgentRole.SUPERVISOR,
+            event_type=EventType.RUN_FINISHED,
+            details={
+                "status": RunStatus.FAILED.value,
+                "stage": stage,
+                "reason": reason,
+            },
+        )
+        return failed
 
     def _abort_on_step_cap(self, state: RunState) -> RunState:
         now = utc_now()
