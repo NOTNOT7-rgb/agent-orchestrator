@@ -62,7 +62,7 @@ Duration:  3335.0 ms (offline)
 **What this is NOT:**
 - **Not a general DAG engine:** `_build_initial_state()` hardcodes a fixed 6-node pipeline; no API or CLI flag accepts an arbitrary custom graph.
 - **Not concurrent:** `Supervisor._execute_loop()` runs one ready task at a time in a single process.
-- **Not an LLM planner:** Planning, research, enrichment, and dispatch are deterministic Python over a 54-company offline catalog; an optional LLM (`ORCHESTRATOR_PROVIDER=gemini|openai`) is used only to rewrite `EmailDraft.body`.
+- **Not an LLM planner:** Planning, research, enrichment, and dispatch are deterministic Python over a 54-company offline catalog (or uploaded CSV/XLSX leads in the web UI); an optional LLM (`ORCHESTRATOR_PROVIDER=gemini|openai`) is used only for email drafting (`EmailDraft.subject` / `EmailDraft.body`).
 
 ## Concepts
 
@@ -81,23 +81,24 @@ See [docs/design.md](docs/design.md) for architecture diagrams and domain invari
 
 ## Verification
 
-Verified offline, no API key required: 56 tests pass (`uv run pytest`) and `uv run ruff check src tests` is clean.
+Verified offline, no API key required: 65 tests pass (`uv run pytest`) and `uv run ruff check src tests` is clean.
 
 ## Design choices
 
 - No telemetry; local SQLite only (`runs`, `run_checkpoints`, `task_nodes`, `episodic_runs`, `long_term_memories`, `human_gates`, `human_decisions`, `tool_executions`, `trace_events`).
 - Approval digest is recomputed at execution time — stale approvals or tampered payloads are rejected.
-- Tool-layer atomic idempotency via SQLite `tool_executions` (deterministic default key `run_id:task_id:tool_name:args_hash[:16]`; two-phase `intent` -> `completed`/`failed` writes inside `BEGIN IMMEDIATE`) plus configurable per-tool execution timeouts.
+- Tool-layer atomic idempotency via SQLite `tool_executions` (deterministic default key `run_id:task_id:tool_name:args_hash[:16]`; two-phase `intent` -> `completed`/`failed` writes inside `BEGIN IMMEDIATE`) plus configurable per-tool execution timeouts (`60.0s` default).
 - Kill switch (`system_controls`) is checked at run start, every supervisor loop iteration, and each tool call, and surfaces explicitly as `RunStatus.ABORTED` in the web UI.
 - Web UI includes cross-origin CSRF protection (`Origin`/`Referer`/`Sec-Fetch-Site`), security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`), CR/LF credential validation, campaign switcher, sample CSV download, and formula-safe receipts CSV export.
-- Provider errors are classified (`retryable` vs non-retryable `ProviderError`) with fixed backoff (`0.5s`, `1.0s`) on retryable errors only.
+- Optional LLM drafting (`EnvAdapterProvider`) wraps untrusted lead data and campaign briefs in per-request nonce delimiters with `system_instruction` separation, strict JSON/URL/length/cliche validation, and a second-pass compliance claim verifier.
+- Provider errors are classified (`retryable` vs non-retryable `ProviderError`) with fixed backoff (`0.5s`, `1.0s`) on retryable errors; consecutive identical failures with unchanged inputs (excluding HTTP 429 rate limits) short-circuit to a `retry_exhausted` gate, and 0-lead/0-yield runs fail cleanly (`RunStatus.FAILED`) instead of reporting empty completion.
 - Full audit trail: `trace_events` SQLite table plus per-run append-only JSONL files.
 
 ## Known limitations
 
 > **Note:** `LongTermMemory.search()` uses **lexical search (SQLite FTS5 BM25)**, not semantic vector embeddings. Synonym/paraphrase queries without shared tokens will not match.
 
-See [AUDIT.md](AUDIT.md) for the full production-readiness audit, remaining open risks (such as prompt-injection delimiting, per-tool timeouts, and empty-lead completion), and what this should not be connected to yet.
+See [AUDIT.md](AUDIT.md) and [AUDIT-WEB.md](AUDIT-WEB.md) for the full production-readiness audits, remaining open items (single-process sequential execution, `os.environ` sharing when env keys are used, no user login or encryption at rest for shared hosting, and unbounded upload buffering), and what this should not be connected to yet.
 
 ## Help
 
